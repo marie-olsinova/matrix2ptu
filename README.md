@@ -14,6 +14,8 @@ plus frame and line markers.
 [Features](#features) ·
 [Installation](#installation) ·
 [Quick start](#quick-start) ·
+[Default settings](#default-settings-what-you-get-without-any-options) ·
+[Options](#options-you-can-set) ·
 [Commands](#commands) ·
 [Configuration](#configuration) ·
 [Output files](#output-files) ·
@@ -41,6 +43,13 @@ plus frame and line markers.
 * **Point measurements** (time series in one spot, Imspector scan mode `t`, e.g.
   for FCS): recognised automatically; written without image markers, every photon
   with its own time stamp ([below](#point-measurements-fcs)).
+* **Both detectors in one acquisition** (Matrix 1 + Matrix 2): each event file is
+  assigned to its detector by its name ([below](#both-detectors-in-one-acquisition)).
+* **Flyback photons removed by default**: photons recorded while the scanner
+  returns (and before the first line) are left out and counted in the report;
+  `--keep-all-photons` keeps them.
+* **Batch conversion** of a whole folder, and conversion of a single file
+  **without any configuration file**.
 * **TDC calibration** (code-density) per element, re-usable for dim data.
 * **Provenance for every parameter:** each value is reported together with where
   it came from (config, `.msr`/`.obf`, or measured from the stream), and
@@ -80,20 +89,15 @@ are needed.
    with the `matrix2ptu` command ready. If Windows shows *"Windows protected
    your PC"*, click *More info → Run anyway* (the file comes from the internet
    and is not signed).
-4. **Run a conversion** (here for data in `D:\Data\2026-11-11`; see the
-   [Quick start](#quick-start) for writing the config):
+4. **Run a conversion** (here for data in `D:\Data\2026-11-11`):
    ```bat
-   matrix2ptu --help
-   matrix2ptu inspect D:\Data\2026-11-11\Matrix.raw --msr D:\Data\2026-11-11\Matrix.msr
-   copy configs\matrix.yaml D:\Data\2026-11-11\matrix.yaml
-   notepad D:\Data\2026-11-11\matrix.yaml
-   matrix2ptu convert D:\Data\2026-11-11\matrix.yaml --dry-run
-   matrix2ptu convert D:\Data\2026-11-11\matrix.yaml --validate
+   matrix2ptu convert D:\Data\2026-11-11\Matrix.raw --validate
+   matrix2ptu batch D:\Data\2026-11-11 --validate
    ```
-   In the config, use absolute paths (relative paths are relative to the
-   folder the terminal is in), e.g.
-   `raw: 'D:\Data\2026-11-11\Matrix.raw'` and
-   `directory: 'D:\Data\2026-11-11\ptu'`.
+   The first line converts one acquisition (`Matrix.msr` must be next to
+   `Matrix.raw`), the second every acquisition in the folder. The PTU files
+   are written to `D:\Data\2026-11-11\matrix2ptu_out\`. Put paths with
+   spaces in double quotes: `matrix2ptu batch "D:\Data\měření 1"`.
 
 `matrix2ptu.bat` can also be called with its full path from any terminal or
 script, e.g. `C:\matrix2ptu\matrix2ptu-0.1.0-windows-x64\matrix2ptu.bat convert my.yaml`.
@@ -127,67 +131,104 @@ Without installing, the package also runs as `PYTHONPATH=src python -m matrix2pt
 
 ## Quick start
 
-1. **Collect the input files** of one measurement:
-   * the event stream (required): the `.raw` file **or** the streamed `.obf` file;
-   * the `.msr` file of the same measurement (strongly recommended).
+**Save the `.msr` together with the event file** in Imspector (for a `.raw` it is
+required, for a streamed `.obf` recommended), give both the same name, and run:
 
-   A `.raw` file has no header. Without the `.msr`, image size, dwell time,
-   sequence structure, laser frequency and per-element delays must be written
-   in the config. A streamed `.obf` carries these parameters itself; its `.msr`
-   is then used for cross-checks and as the validation reference.
+```bash
+matrix2ptu convert D:/data/2026-12-04/Cell1.obf --validate   # one acquisition
+matrix2ptu convert D:/data/2026-12-04/Cell1.raw --validate   # needs Cell1.msr next to it
+matrix2ptu batch   D:/data/2026-12-04 --validate             # every acquisition in the folder
+```
 
-2. **Inspect the stream** (optional, helps to fill in the config):
-   ```bash
-   matrix2ptu inspect data/Matrix.raw --msr data/Matrix.msr
-   matrix2ptu inspect data/MatrixOBF.obf --msr data/MatrixOBF.msr
-   ```
+That is all: no configuration file is needed. Every setting is read from the
+`.obf`/`.msr` of the same acquisition or measured from the stream, and the
+[defaults below](#default-settings-what-you-get-without-any-options) give the
+cleanest result. The output goes to `D:/data/2026-12-04/matrix2ptu_out/Cell1/`:
 
-3. **Write a YAML config for this dataset.** Copy the closest example from
-   [`configs/`](configs/) and edit it:
+| file | content |
+|---|---|
+| `Cell1_detector_resolved.ptu` | 23 detector channels (one per SPAD element) |
+| `Cell1_pooled.ptu` | all elements in channel 0, after per-element delay correction |
+| `Cell1_conversion_report.json` | every parameter used and where it came from, warnings, photon counts (including the removed flyback photons) |
+| `validation_report.json` | result of every check (with `--validate`) |
+| `config_used.yaml` | the complete settings of this conversion |
 
-   | example | use for |
-   |---|---|
-   | [`matrix.yaml`](configs/matrix.yaml) | `.raw`, one sequence |
-   | [`sequence.yaml`](configs/sequence.yaml) | `.raw`, line-interleaved sequences |
-   | [`matrix_obf.yaml`](configs/matrix_obf.yaml) | streamed `.obf`, one sequence |
-   | [`orangebeads_obf.yaml`](configs/orangebeads_obf.yaml) | streamed `.obf`, CONF + STED |
-   | [`beads_obf_split.yaml`](configs/beads_obf_split.yaml) | streamed `.obf`, one PTU per sequence (input for pixel reassignment) |
+Then:
+1. Read the printed warnings, if any (they also are in the report).
+2. Check that the validation ends with all checks `PASS`.
+3. Open the PTU files in FLOPA or SymPhoTime ([below](#opening-the-ptu-files)).
 
-   Edit at least:
-   * `input.raw` **or** `input.obf`, then `input.msr` and `output.directory`;
-   * `scan.*`: image size, pixel size, dwell **per line pass**;
-   * `acquisition.sequences`: name and `line_accumulation` of each sequence, in
-     acquisition order;
-   * `output.modes`, and `output.split_sequences: true` if you need one PTU per
-     sequence (e.g. for SymPhoTime);
-   * for dim data (fewer than about 1000 photons in some element): set
-     `timing.tdc_calibration_file` to a table from a bright acquisition of the
-     same session (see [OBF_REPORT §4.2](docs/OBF_REPORT.md));
-   * leave the `timing.*` delays and the laser frequency as `auto` when the
-     `.msr` is available.
+`--dry-run` checks the files and the parameters without writing any PTU.
+`matrix2ptu inspect FILE` prints what the stream and its metadata contain.
 
-   The example configs point to the development datasets (`inputs/`,
-   `inputs2/`, …), which are not part of the repository. Relative paths are
-   relative to the folder you run `matrix2ptu` from.
+---
 
-4. **Dry run**: checks all parameters and writes only the report, no PTU:
-   ```bash
-   matrix2ptu convert configs/my_data.yaml --dry-run
-   ```
-   Read the printed values, their sources and any warnings, and fix the config
-   if needed.
+## Default settings (what you get without any options)
 
-5. **Convert and validate:**
-   ```bash
-   matrix2ptu convert configs/my_data.yaml --validate
-   # single-sequence data with a reference intensity image from Imspector:
-   matrix2ptu convert configs/my_data.yaml --validate --tif data/Intensity.tif
-   ```
+| aspect | default | why | to change |
+|---|---|---|---|
+| acquisition parameters (image size, pixel size, dwell, sequences and line accumulations, laser frequency, per-element delays) | read from the `.obf`/`.msr`; checked against the stream | no typing errors, nothing to enter | write the value in a YAML file ([Options](#options-you-can-set)) |
+| `.msr` | the one with the same name; for a streamed `.obf` also the `.msr` with identical parameters (both detectors in one acquisition) | | `--msr FILE` |
+| image or point measurement (FCS) | from Imspector's scan mode | | `scan.measurement` |
+| detector (both detectors streamed) | from the file name: `Matrix1_…`/`Matrix2_…` (Imspector) or `M1_…`/`M2_…` | | `input.detector` |
+| **photons outside the line windows** (scanner flyback, before the first line; for FCS before and after the series) | **left out**; their number per sequence is in the report and the PTU header | the PTU holds exactly the photons of the image (series), so whole-file decays and correlations are not contaminated (up to 14 % of photons in STED data, with a different decay) | `--keep-all-photons` or `output.drop_outside_line_windows: false` |
+| per-element delay correction | on (Imspector's delays from the `.msr`) | all 23 IRFs coincide (~30 ps RMS); essential for the pooled file | `timing.apply_element_delays` |
+| TDC calibration | from the file itself (code density), per element | | `timing.tdc_calibration_file` for dim data |
+| micro-time bin | 5 ps | finer than the ~30 ps precision; the file size does not depend on it | `timing.microtime_resolution_ps` |
+| output files | detector-resolved **and** pooled | | `output.modes` |
+| sequences (e.g. CONF + STED) | one PTU with all line passes in acquisition order (FLOPA reads it with the line accumulations) | | `output.split_sequences: true` adds one PTU per sequence (SymPhoTime) |
+| existing PTU files | not overwritten | | `--overwrite` (batch) or `output.overwrite` |
+| validation | off (it doubles the run time) | | `--validate` (recommended) |
 
-6. **Check the outputs** in `output.directory` ([table below](#output-files)),
-   especially `*_conversion_report.json` and `validation_report.json`.
+Nothing else is changed: every photon inside the line windows (or the series)
+is written with its own laser pulse and micro time. No time gating, no
+crosstalk filtering, no binning, no pixel reassignment.
 
-7. **Open the PTU files** in FLOPA or SymPhoTime ([below](#opening-the-ptu-files)).
+---
+
+## Options you can set
+
+**On the command line** (`convert` with a `.raw`/`.obf` file, and `batch`):
+
+| option | effect |
+|---|---|
+| `--validate` | run the checks after the conversion (recommended) |
+| `--keep-all-photons` | also write the photons outside the line windows (flyback etc.) |
+| `--dry-run` | check the files and parameters, write no PTU |
+| `--msr FILE` | (`convert`) the `.msr` to use, if its name differs |
+| `--out DIR` | output folder instead of `<folder>/matrix2ptu_out` |
+| `--config FILE` | a YAML file with the settings that differ from the defaults (below) |
+| `--recursive` | (`batch`) also convert files in subfolders |
+| `--overwrite` | (`batch`) replace existing PTU files |
+| `--no-flopa` | skip the FLOPA/tttrkit check during validation |
+
+**In a settings file** (`--config FILE`): write only what should differ from the
+defaults. Example, one PTU per sequence for SymPhoTime and only the pooled file:
+
+```yaml
+output:
+  modes: [pooled]
+  split_sequences: true
+```
+
+| setting | values | default |
+|---|---|---|
+| `output.modes` | `[detector_resolved, pooled]`, or one of them (half the disk space) | both |
+| `output.split_sequences` | `true`: also one PTU per sequence | `false` |
+| `output.drop_outside_line_windows` | `false`: keep the flyback photons | `true` |
+| `output.hw_type` | PTU `HW_Type` text; try `"MultiHarp 150 4P"` if SymPhoTime refuses the file | `Abberior MATRIX (SPAD23) converted` |
+| `timing.microtime_resolution_ps` | PTU micro-time bin in ps (e.g. 50, 100) | 5 |
+| `timing.tdc_calibration_file` | `*_tdc_calibration.npz` from a bright acquisition of the same session; needed when some element has fewer than ~1000 photons (the conversion stops and says so) | from the file |
+| `timing.apply_element_delays` | `false`: keep the raw element timing | `true` |
+| `timing.laser_frequency_hz` | laser repetition rate, if there is no `.msr` | measured / `.msr` |
+| `scan.line_start_offset_us` | shift of the pixel grid against the line marker | 0 |
+| `input.detector` | `Matrix1` / `Matrix2`, if the file name does not say it | from the name |
+| `scan.*`, `acquisition.sequences` | image and sequence parameters, only needed for a `.raw` without its `.msr` | from the `.msr` |
+
+All settings, with the checks applied to each:
+[Configuration](#configuration). A YAML file can also describe one acquisition
+completely, including its input files (`matrix2ptu convert my.yaml`), as in the
+examples in [`configs/`](configs/).
 
 ---
 
@@ -237,8 +278,9 @@ configs\batch_example.yaml`; quote paths with spaces.
 | command | purpose |
 |---|---|
 | `matrix2ptu inspect STREAM [--msr MSR]` | summarise a `.raw` / streamed `.obf` (and its metadata) |
-| `matrix2ptu convert CONFIG [--dry-run] [--validate] [--tif TIF] [--no-flopa]` | convert according to a YAML config |
-| `matrix2ptu batch FOLDER [--config SHARED] [--out DIR] [--recursive] [--overwrite] [--dry-run] [--validate]` | convert every `.raw` / streamed `.obf` in a folder ([above](#batch-conversion-a-whole-folder)) |
+| `matrix2ptu convert FILE.raw\|FILE.obf [--msr MSR] [--config SETTINGS] [--out DIR] [--keep-all-photons] [--dry-run] [--validate]` | convert one acquisition with automatic settings ([Quick start](#quick-start)) |
+| `matrix2ptu convert CONFIG.yaml [--dry-run] [--validate] [--tif TIF] [--no-flopa] [--keep-all-photons]` | convert according to a YAML file that names the input files |
+| `matrix2ptu batch FOLDER [--config SETTINGS] [--out DIR] [--recursive] [--overwrite] [--keep-all-photons] [--dry-run] [--validate]` | convert every `.raw` / streamed `.obf` in a folder ([above](#batch-conversion-a-whole-folder)) |
 | `matrix2ptu ism-calibrate ... --experimental` | **experimental, disabled by default**: pixel-reassignment calibration ([below](#pixel-reassignment-ism--experimental-disabled-by-default)) |
 | `matrix2ptu ism-reassign ... --experimental` | **experimental, disabled by default**: apply pixel reassignment |
 
@@ -304,7 +346,7 @@ timing:
 | `timing.tdc_calibration_file` | re-use a TDC table (`*_tdc_calibration.npz`) | needed for dim data; missing TDC codes are filled from neighbouring codes |
 | `output.modes` | `detector_resolved`, `pooled` | — |
 | `output.split_sequences` | also write one PTU per sequence | — |
-| `output.drop_outside_line_windows` | `true`: do not write photons outside the line windows (before the first line start, scanner flyback; for point measurements: outside the series). Default `false` keeps all events. The count is always in the conversion report | — |
+| `output.drop_outside_line_windows` | default `true`: photons outside the line windows (before the first line start, scanner flyback; for point measurements: outside the series) are not written. `false` (or `--keep-all-photons`) keeps every recorded event. The count is always in the conversion report | — |
 | `output.hw_type` | PTU `HW_Type` string | — |
 
 Fully commented examples: [`configs/matrix.yaml`](configs/matrix.yaml),
@@ -334,11 +376,10 @@ With `split_sequences: true`, one PTU per sequence is written in addition.
 **line accumulations** to match the config, e.g. `(1)` for a single sequence or
 `(2, 5)` for CONF with 2 and STED with 5 accumulations. Markers: frame = 4,
 line start = 1, line stop = 2 (FLOPA defaults). The detector-resolved file gives
-a `channel` dimension of 23. By default, photons recorded during the scanner
-flyback stay in the PTU but fall outside the line windows; image readers ignore
-them, whole-file decay histograms and correlations include them
-([OBF_REPORT §6.3](docs/OBF_REPORT.md)). Set
-`output.drop_outside_line_windows: true` to leave them out of the PTU.
+a `channel` dimension of 23. Photons recorded during the scanner flyback are
+not in the PTU by default ([OBF_REPORT §6.3](docs/OBF_REPORT.md)). With
+`--keep-all-photons` they are; image readers then ignore them, but whole-file
+decay histograms and correlations include them.
 
 ### Both detectors in one acquisition
 
@@ -366,7 +407,7 @@ A time series in one spot (Imspector scan mode `t`) is converted like this:
 * the **series window** is [line marker, line marker + 1 / line frequency), i.e.
   exactly Imspector's series (10 s for a 10 s measurement). The few photons
   outside it (dark counts before the start and after the end) are counted in the
-  report and removed with `output.drop_outside_line_windows: true`;
+  report and left out of the PTU (kept with `--keep-all-photons`);
 * the laser frequency cannot be measured without scan lines; it is taken from the
   Imspector sync setting (internal sync) or Imspector's measurement of the
   external sync input, or from `timing.laser_frequency_hz`;

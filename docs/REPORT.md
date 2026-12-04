@@ -241,8 +241,10 @@ and image `.obf` files.
 * **Pooled output** is built per event: each photon keeps its own nsync and delay-corrected
   dtime, and only the channel field is set to 0. Nothing is summed.
 * **No events are invented or removed**, except photons outside the first–last sync record
-  range, which have no pulse reference. There were 0 such photons in both files. Photons
-  recorded during flyback, or before the first line, stay in the file; readers ignore them.
+  range, which have no pulse reference. There were 0 such photons in both files.
+  *Update 2026-12-04:* photons recorded during the flyback, or before the first line, are
+  now left out by default (`output.drop_outside_line_windows: true`; their count is in the
+  conversion report and the header). `--keep-all-photons` writes them too; readers ignore them.
 
 **Libraries [V]:**
 

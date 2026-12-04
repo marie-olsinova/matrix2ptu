@@ -16,10 +16,11 @@ output:
   modes: [detector_resolved, pooled]   # write only one of them to halve the disk space
   split_sequences: false               # true: one PTU per sequence (e.g. for SymPhoTime)
   overwrite: false                     # or use --overwrite on the command line
-  # true: photons outside the line windows (before the first line start and
-  # during the scanner flyback) are not written. Recommended for STED
-  # sequences analysed with whole-file decays or for FCS of image data.
-  drop_outside_line_windows: false
+  # true (default): photons outside the line windows (before the first line
+  # start and during the scanner flyback; for point measurements before and
+  # after the series) are not written; their count is in the report.
+  # false (or --keep-all-photons): every recorded event is written.
+  drop_outside_line_windows: true      # default; false keeps every recorded event
 
 timing:
   microtime_resolution_ps: 5           # PTU micro-time bin; does not change the file size

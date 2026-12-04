@@ -147,7 +147,9 @@ photon for the absolute time and phase. For Matrix it is tttrkit's reconstructio
   file would not. *Done 2026-11-30:* `output.drop_outside_line_windows` (default `false`
   keeps all events). The photons are removed after the pixel assignment, before writing;
   the count per sequence is always in the conversion report, the choice in the PTU header
-  (`UsrMX_OutsideLineWindows`). Not yet run on the real STED data.
+  (`UsrMX_OutsideLineWindows`). *Default `true` since 2026-12-04* (`--keep-all-photons` keeps
+  them); checked on Matrix, Sequence, the 561 nm STED data (13.7 % removed), the two-detector
+  and the FCS data, all validation checks pass.
 * **K. Batch conversion:** *done 2026-11-30:* `matrix2ptu batch FOLDER`, shared YAML
   settings, `.raw` paired with the `.msr` of the same name, summary CSV/JSON.
 * **L. Point measurements (FCS):** *done 2026-12-03:* `scan.measurement: point` (automatic

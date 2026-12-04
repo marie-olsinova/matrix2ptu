@@ -10,20 +10,21 @@ START
   "More info" and "Run anyway" (the files are not signed).
 
 CONVERT (example for data in D:\Data\2026-11-11)
-  matrix2ptu inspect D:\Data\2026-11-11\Matrix.raw --msr D:\Data\2026-11-11\Matrix.msr
-  copy configs\matrix.yaml D:\Data\2026-11-11\matrix.yaml
-  notepad D:\Data\2026-11-11\matrix.yaml
-      set input.raw (or input.obf), input.msr and output.directory as
-      absolute paths in single quotes, e.g.  raw: 'D:\Data\2026-11-11\Matrix.raw'
-  matrix2ptu convert D:\Data\2026-11-11\matrix.yaml --dry-run
-  matrix2ptu convert D:\Data\2026-11-11\matrix.yaml --validate
+  Save the .msr together with the .raw / streamed .obf, with the same name.
+  matrix2ptu convert D:\Data\2026-11-11\Matrix.raw --validate
+      one acquisition; all settings are read from Matrix.msr
+  matrix2ptu batch D:\Data\2026-11-11 --validate
+      every acquisition in the folder
+  Output: D:\Data\2026-11-11\matrix2ptu_out\. Quote paths with spaces:
+  matrix2ptu batch "D:\Data\mereni 1"
 
-  Example configs for other kinds of data are in configs\. All options,
-  output files and how to open the PTUs: README.md in this folder.
+  Defaults: all parameters from the .msr/.obf; detector-resolved and pooled
+  PTU; photons during the scanner flyback left out (--keep-all-photons keeps
+  them). Other options: README.md in this folder ("Options you can set").
 
 FROM OTHER SCRIPTS
   Call matrix2ptu.bat with its full path, e.g.
-  "C:\matrix2ptu\matrix2ptu-<version>-windows-x64\matrix2ptu.bat" convert my.yaml
+  "C:\matrix2ptu\matrix2ptu-<version>-windows-x64\matrix2ptu.bat" convert D:\Data\Cell1.obf
   Exit code: 0 = ok, 1 = error, 2 = a validation check failed.
 
 PIXEL REASSIGNMENT

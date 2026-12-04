@@ -110,6 +110,38 @@ def find_inputs(folder: str, recursive: bool = False) -> tuple[list[dict], list[
     return todo, skipped
 
 
+def single_file_config(stream: str, out_dir: str | None = None,
+                       config_path: str | None = None, msr: str | None = None) -> tuple[dict, str]:
+    """Configuration for converting one .raw / streamed .obf without writing a
+    YAML file: the .msr is paired as in the batch (same name, or for a streamed
+    .obf the .msr with the same Imspector parameters), everything else is
+    'auto'.  Output: <folder>/matrix2ptu_out/<name>/ unless out_dir is given.
+    Returns (merged configuration, how the .msr was found)."""
+    from .obf import find_event_stream
+    ext = os.path.splitext(stream)[1].lower()
+    if ext not in STREAM_EXT:
+        raise ValueError(f"not a .raw or streamed .obf file: {stream}")
+    if not os.path.isfile(stream):
+        raise ValueError(f"file not found: {stream}")
+    kind = ext[1:]
+    if kind == "obf":
+        find_event_stream(stream)       # clear error for an image .obf
+    how = "given (--msr)" if msr else ""
+    if msr is None:
+        msr, how = _find_msr(stream), "same name"
+        if msr is None and kind == "obf":
+            msr, how = _match_msr_by_parameters(stream, {}), "same Imspector parameters"
+        if msr is None:
+            how = "none found"
+    user = _load_shared(config_path)
+    user["input"] = {kind: stream, "msr": msr}
+    out = user.setdefault("output", {})
+    name = os.path.splitext(os.path.basename(stream))[0]
+    base = out_dir or out.get("directory") or os.path.join(os.path.dirname(stream) or ".", "matrix2ptu_out")
+    out["directory"] = os.path.join(base, name)
+    return config_from_dict(user), how
+
+
 def _load_shared(config_path: str | None) -> dict:
     if not config_path:
         return {}
@@ -124,8 +156,10 @@ def _load_shared(config_path: str | None) -> dict:
 
 def run_batch(folder: str, out_dir: str | None = None, config_path: str | None = None,
               recursive: bool = False, validate: bool = False, run_flopa: bool = True,
-              overwrite: bool = False, dry_run: bool = False) -> dict:
+              overwrite: bool = False, dry_run: bool = False, keep_all_photons: bool = False) -> dict:
     shared = _load_shared(config_path)
+    if keep_all_photons:
+        shared.setdefault("output", {})["drop_outside_line_windows"] = False
     config_from_dict({**copy.deepcopy(shared), "input": {"raw": "check.raw"}})   # unknown keys -> error now
     out_dir = out_dir or (shared.get("output") or {}).get("directory") or os.path.join(folder, "matrix2ptu_out")
     todo, skipped = find_inputs(folder, recursive)

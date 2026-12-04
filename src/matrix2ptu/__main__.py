@@ -28,13 +28,22 @@ def main(argv=None):
     a.add_argument("raw", help=".raw stream or streamed .obf")
     a.add_argument("--msr")
 
-    c = sub.add_parser("convert", help="convert according to a YAML configuration")
-    c.add_argument("config")
+    c = sub.add_parser("convert", help="convert one acquisition: a .raw / streamed .obf file "
+                                       "(all settings automatic) or a YAML configuration")
+    c.add_argument("config", help=".raw or streamed .obf file, or a YAML configuration")
+    c.add_argument("--msr", help="(file input) .msr of the same acquisition; default: same name, "
+                                 "or for a streamed .obf the .msr with the same parameters")
+    c.add_argument("--config", dest="shared", metavar="YAML",
+                   help="(file input) settings to use instead of the defaults (no 'input' section)")
+    c.add_argument("--out", help="(file input) output folder (default: <folder>/matrix2ptu_out)")
     c.add_argument("--validate", action="store_true", help="run validation checks afterwards")
     c.add_argument("--tif", help="reference intensity TIFF for validation (single-sequence data)")
     c.add_argument("--no-flopa", action="store_true", help="skip the tttrkit/FLOPA reconstruction check")
     c.add_argument("--dry-run", action="store_true",
                    help="decode and check parameters, write only the report (no PTU)")
+    c.add_argument("--keep-all-photons", action="store_true",
+                   help="also write the photons outside the line windows (flyback, before the "
+                        "first line; point measurements: outside the series)")
 
     b = sub.add_parser("batch", help="convert every .raw / streamed .obf in a folder")
     b.add_argument("folder", help="folder with the .raw / .obf files (and their .msr files)")
@@ -44,6 +53,8 @@ def main(argv=None):
     b.add_argument("--validate", action="store_true", help="run the validation checks for each file")
     b.add_argument("--no-flopa", action="store_true", help="skip the tttrkit/FLOPA reconstruction check")
     b.add_argument("--overwrite", action="store_true", help="replace existing PTU files")
+    b.add_argument("--keep-all-photons", action="store_true",
+                   help="also write the photons outside the line windows (flyback etc.)")
     b.add_argument("--dry-run", action="store_true",
                    help="decode and check every file, write only the reports (no PTU)")
 
@@ -85,9 +96,29 @@ def main(argv=None):
                 m = read_msr_metadata(args.msr)
                 print(json.dumps(m, indent=2, default=str))
         elif args.cmd == "convert":
+            import os
             from .converter import convert
+            if os.path.splitext(args.config)[1].lower() in (".raw", ".obf"):
+                from .batch import single_file_config
+                import yaml
+                cfg, how = single_file_config(args.config, out_dir=args.out,
+                                              config_path=args.shared, msr=args.msr)
+                print(f"metadata: {cfg['input']['msr'] or 'no .msr'} ({how})")
+            else:
+                if args.msr or args.shared or args.out:
+                    raise ValueError("--msr, --config and --out are for a .raw/.obf input; "
+                                     "with a YAML configuration set them in the file")
+                from .config import load_config
+                cfg = load_config(args.config)
+            if args.keep_all_photons:
+                cfg["output"]["drop_outside_line_windows"] = False
+            if os.path.splitext(args.config)[1].lower() in (".raw", ".obf"):
+                os.makedirs(cfg["output"]["directory"], exist_ok=True)
+                with open(os.path.join(cfg["output"]["directory"], "config_used.yaml"), "w",
+                          encoding="utf-8") as f:
+                    yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
             res = convert(args.config, only_validate_inputs=args.dry_run,
-                          keep_validation_data=args.validate)
+                          keep_validation_data=args.validate, cfg=cfg)
             if args.validate and not args.dry_run:
                 from .validate import validate
                 out = validate(res, tif_path=args.tif, run_flopa=not args.no_flopa)
@@ -98,7 +129,7 @@ def main(argv=None):
             s = run_batch(args.folder, out_dir=args.out, config_path=args.config,
                           recursive=args.recursive, validate=args.validate,
                           run_flopa=not args.no_flopa, overwrite=args.overwrite,
-                          dry_run=args.dry_run)
+                          dry_run=args.dry_run, keep_all_photons=args.keep_all_photons)
             if s["n_failed"]:
                 return 1
             if s["n_validation_failed"]:

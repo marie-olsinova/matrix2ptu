@@ -44,8 +44,10 @@ DEFAULTS = {
         # written (before the first line start, and during the scanner flyback).
         # Point measurements: photons outside the series [start marker, start +
         # 1/line frequency) are not written (dark counts before / after it).
-        # Default false keeps every recorded event; image readers ignore them.
-        "drop_outside_line_windows": False,
+        # Default true: the PTU holds only the photons that belong to the image
+        # (or the series); how many were left out is always in the conversion
+        # report and in the PTU header.  false keeps every recorded event.
+        "drop_outside_line_windows": True,
         # PTU HW_Type string. Honest default; if SymPhoTime refuses the file,
         # try the string Imspector writes for MultiHarp data ("MultiHarp 150 4P").
         "hw_type": "Abberior MATRIX (SPAD23) converted",

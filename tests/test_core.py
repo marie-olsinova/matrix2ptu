@@ -744,3 +744,38 @@ def test_two_detector_acquisition_pairs_shared_msr():
     r = resolve(config_from_dict({"input": {"obf": t["file"]}}), read_msr_metadata(t["file"], "Matrix1"))
     assert [q["line_accumulation"] for q in r["sequences"]] == [5, 2]
     assert r["pixel_dwell_us"] == pytest.approx(20.0)
+
+
+def test_defaults_leave_out_photons_outside_line_windows():
+    from matrix2ptu.config import config_from_dict
+    cfg = config_from_dict({"input": {"raw": "x.raw"}})
+    assert cfg["output"]["drop_outside_line_windows"] is True
+    assert cfg["output"]["modes"] == ["detector_resolved", "pooled"]
+    assert cfg["timing"]["apply_element_delays"] is True
+
+
+def test_single_file_config(tmp_path):
+    from matrix2ptu.batch import single_file_config
+    raw = tmp_path / "Cell1.raw"
+    raw.write_bytes(b"\0" * 8)
+    (tmp_path / "Cell1.msr").write_bytes(b"")
+    shared = tmp_path / "settings.yaml"
+    shared.write_text("output:\n  modes: [pooled]\n", encoding="utf-8")
+    cfg, how = single_file_config(str(raw), config_path=str(shared))
+    assert cfg["input"]["raw"] == str(raw)
+    assert cfg["input"]["msr"] == str(tmp_path / "Cell1.msr") and how == "same name"
+    assert cfg["output"]["directory"] == os.path.join(str(tmp_path), "matrix2ptu_out", "Cell1")
+    assert cfg["output"]["modes"] == ["pooled"]
+    assert cfg["output"]["drop_outside_line_windows"] is True
+    with pytest.raises(ValueError):
+        single_file_config(str(tmp_path / "settings.yaml"))
+
+
+@pytest.mark.skipif(not os.path.exists(r"C:\Users\Marie\Desktop\Matrix2PTU\2026-12-04 PTU Matrix"),
+                    reason="input data not available")
+def test_single_file_config_two_detectors():
+    from matrix2ptu.batch import single_file_config
+    d = r"C:\Users\Marie\Desktop\Matrix2PTU\2026-12-04 PTU Matrix"
+    cfg, how = single_file_config(os.path.join(d, "M2_beads_sequence_LA5_LA2_A4.obf"))
+    assert os.path.basename(cfg["input"]["msr"]) == "M1_M2_beads_sequence_LA5_LA2_A4.msr"
+    assert how == "same Imspector parameters"
