@@ -607,9 +607,19 @@ def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) 
             except Exception as e:  # report, do not hide
                 check("I2 FLOPA/tttrkit reconstruction", False, f"exception: {e!r}")
         # ---- I3 vs Imspector cubes
+        chans = (meta or {}).get("channels") or []
+        own = r.values.get("detector")
         for i, s in enumerate(r["sequences"]):
             if i >= len(names):
                 break
+            if own and len(chans) == len(r["sequences"]) and chans[i].get("detector") not in (None, own):
+                # both detectors streamed: this line step belongs to the other detector's
+                # channel; this stream holds only bleed-through for it, Imspector no image
+                out["notes"].append(
+                    f"sequence {i} ('{s['name']}') is a channel of {chans[i]['detector']}; this "
+                    f"{own} stream has {int(img_ptu[i].sum())} photons in its line step "
+                    "(bleed-through), not compared with Imspector")
+                continue
             ref = cubes[names[i]].astype(np.int64)
             R = ref.sum(-1)
             if R.shape != img_ptu[i].shape:

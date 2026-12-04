@@ -707,3 +707,32 @@ def test_point_mode_detected_from_scan_mode():
     assert r["sequences"] == [{"name": "FCS", "line_accumulation": 1}]
     assert resolve(cfg, _image_meta(scan_mode="xyt"))["measurement"] == "image"
     assert resolve(cfg, _image_meta(scan_mode=""))["measurement"] == "image"
+
+
+def test_detector_names():
+    """Both detectors streaming: Imspector writes one event file per detector with
+    identical parameters (2026-12-04 A4); the file name says which one it is."""
+    from matrix2ptu.msr_meta import detector_from_filename, normalise_detector
+    assert detector_from_filename("Matrix2_2026-11-30_17-46-46.707_250px.raw") == "Matrix2"
+    assert detector_from_filename(r"D:\x\M1_beads_sequence_LA1_LA1_A4.obf") == "Matrix1"
+    assert detector_from_filename("m2-beads.obf") == "Matrix2"
+    assert detector_from_filename("M1_M2_beads_A4.msr") is None          # both named
+    assert detector_from_filename("beads_LA1_A4.obf") is None
+    assert detector_from_filename("Sample_M12.obf") is None
+    assert normalise_detector("M2") == "Matrix2"
+    assert normalise_detector("matrix1") == "Matrix1"
+    assert normalise_detector("auto") is None
+    with pytest.raises(ValueError):
+        normalise_detector("Matrix3")
+
+
+@pytest.mark.skipif(not os.path.exists(r"C:\Users\Marie\Desktop\Matrix2PTU\2026-12-04 PTU Matrix"),
+                    reason="input data not available")
+def test_two_detector_acquisition_pairs_shared_msr():
+    from matrix2ptu.batch import find_inputs
+    todo, _ = find_inputs(r"C:\Users\Marie\Desktop\Matrix2PTU\2026-12-04 PTU Matrix")
+    a4 = {os.path.basename(t["file"]): t for t in todo if "_A4" in t["file"]}
+    assert set(a4) == {"M1_beads_sequence_LA1_LA1_A4.obf", "M2_beads_sequence_LA1_LA1_A4.obf"}
+    for t in a4.values():
+        assert os.path.basename(t["msr"]) == "M1_M2_beads_sequence_LA1_LA1_A4.msr"
+        assert t["msr_match"] == "same Imspector parameters"

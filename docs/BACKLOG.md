@@ -156,6 +156,9 @@ photon for the absolute time and phase. For Matrix it is tttrkit's reconstructio
   Tested on `M1_FCS_10s_beads` (17/17 checks). Open: free dye in solution (B2), buffer
   only (B4), the second Matrix, and the 9.8 ppm difference between Imspector's time-series
   bins and the laser clock (only matters for comparing with Imspector's trace).
+* **M. Two detectors in one acquisition:** *done 2026-12-04:* one event file per detector with
+  identical parameters; detector from `input.detector` or the file name; shared `.msr`
+  paired by parameters; validation per detector. Tested on `M1_/M2_beads_sequence_A4`.
 * **F. Pixel reassignment:** *done 2026-10-22 with a bead calibration* (ISM_REPORT.md):
   `ism-calibrate` / `ism-reassign`, event-level reassigned PTUs.
 

@@ -287,6 +287,7 @@ timing:
 |---|---|---|
 | `input.raw` / `input.obf` | the event stream: a `.raw` file or a streamed `.obf` (exactly one) | — |
 | `input.msr` | metadata and validation reference | optional for `.obf` (its own parameters are used) |
+| `input.detector` | `Matrix1` / `Matrix2`: which detector recorded the event file | `auto`: from the metadata (one detector streamed) or, when both streamed, from the file name (`Matrix1_…`, `M2_…`) |
 | `scan.measurement` | `image` or `point` (time series in one spot, e.g. FCS) | `auto`: `point` when the `.msr`/`.obf` scan mode has no x/y/z axis (e.g. `t`) |
 | `scan.pixels_x`, `pixels_y` | image size | `.msr` (checked against the number of line markers) |
 | `scan.pixel_size_um` | pixel size (header only) | `.msr` |
@@ -338,6 +339,19 @@ flyback stay in the PTU but fall outside the line windows; image readers ignore
 them, whole-file decay histograms and correlations include them
 ([OBF_REPORT §6.3](docs/OBF_REPORT.md)). Set
 `output.drop_outside_line_windows: true` to leave them out of the PTU.
+
+### Both detectors in one acquisition
+
+When Matrix 1 and Matrix 2 stream in the same acquisition, Imspector writes one
+event file per detector (each with the parameters of the whole acquisition, which
+do not say which detector it is) and one `.msr` with the images of both. The
+converter takes the detector from `input.detector` or from the file name
+(`Matrix1_…` / `Matrix2_…` as Imspector names them, or `M1_…` / `M2_…`), and uses
+that detector's delays. The batch pairs the shared `.msr` with both event files by
+their identical parameters. Each detector's stream also holds photons during the
+other detector's line steps (bleed-through); they stay in the PTU as their own
+sequence, and validation compares each stream only with its own detector's
+Imspector images. Tested on one acquisition (Matrix1 561 nm + Matrix2 488 nm).
 
 ### Point measurements (FCS)
 

@@ -43,6 +43,32 @@ def _find_msr(stream_path: str) -> str | None:
     return None
 
 
+def _match_msr_by_parameters(obf_path: str, cache: dict) -> str | None:
+    """The .msr in the folder of a streamed .obf whose Imspector parameters equal
+    the .obf's own, if exactly one does.  Used when no .msr has the same name,
+    e.g. when both detectors streamed: Imspector then writes one .obf per
+    detector and one .msr for the whole acquisition."""
+    from .msr_meta import compare_metadata, read_msr_metadata
+    folder = os.path.dirname(obf_path) or "."
+    try:
+        mo = read_msr_metadata(obf_path)
+    except Exception:
+        return None
+    hits = []
+    for f in sorted(os.listdir(folder)):
+        if os.path.splitext(f)[1].lower() != ".msr":
+            continue
+        p = os.path.join(folder, f)
+        if p not in cache:
+            try:
+                cache[p] = read_msr_metadata(p)
+            except Exception:
+                cache[p] = None
+        if cache[p] is not None and not compare_metadata(mo, cache[p]):
+            hits.append(p)
+    return hits[0] if len(hits) == 1 else None
+
+
 def find_inputs(folder: str, recursive: bool = False) -> tuple[list[dict], list[dict]]:
     """Return (acquisitions to convert, skipped files with the reason)."""
     from .obf import find_event_stream
@@ -56,6 +82,7 @@ def find_inputs(folder: str, recursive: bool = False) -> tuple[list[dict], list[
     else:
         paths = [os.path.join(folder, f) for f in sorted(os.listdir(folder))]
     todo, skipped = [], []
+    msr_cache = {}
     for p in paths:
         ext = os.path.splitext(p)[1].lower()
         if not os.path.isfile(p) or ext not in STREAM_EXT:
@@ -67,7 +94,10 @@ def find_inputs(folder: str, recursive: bool = False) -> tuple[list[dict], list[
             except Exception as e:      # image .obf, compressed stream, damaged file
                 skipped.append({"file": p, "reason": f"not a streamed .obf with photon events: {e}"})
                 continue
-        todo.append({"file": p, "kind": kind, "msr": _find_msr(p)})
+        msr, how = _find_msr(p), "same name"
+        if msr is None and kind == "obf":
+            msr, how = _match_msr_by_parameters(p, msr_cache), "same Imspector parameters"
+        todo.append({"file": p, "kind": kind, "msr": msr, "msr_match": how if msr else ""})
     # output folder names: file name without extension, unique within the batch
     stems = {}
     for t in todo:
@@ -106,7 +136,8 @@ def run_batch(folder: str, out_dir: str | None = None, config_path: str | None =
 
     rows = []
     for i, t in enumerate(todo, 1):
-        log(f"=== [{i}/{len(todo)}] {t['file']}" + (f" (+ {os.path.basename(t['msr'])})" if t["msr"] else ""))
+        log(f"=== [{i}/{len(todo)}] {t['file']}"
+            + (f" (+ {os.path.basename(t['msr'])}, {t['msr_match']})" if t["msr"] else ""))
         user = copy.deepcopy(shared)
         user["input"] = {t["kind"]: t["file"], "msr": t["msr"]}
         out = user.setdefault("output", {})
@@ -115,7 +146,7 @@ def run_batch(folder: str, out_dir: str | None = None, config_path: str | None =
         if overwrite:
             out["overwrite"] = True
         row = {"file": t["file"], "kind": t["kind"], "msr": t["msr"] or "", "status": "",
-               "measurement": "", "photons": "", "photons_outside_line_windows": "", "outside_removed": "",
+               "detector": "", "measurement": "", "photons": "", "photons_outside_line_windows": "", "outside_removed": "",
                "warnings": 0, "validation": "", "seconds": "", "output_dir": out["directory"],
                "error": "", "warning_texts": []}
         t0 = time.time()
@@ -132,6 +163,7 @@ def run_batch(folder: str, out_dir: str | None = None, config_path: str | None =
             row.update(status="checked (dry run)" if dry_run else "converted",
                        photons=rep["raw_summary"]["photons"],
                        measurement=rep["derived"]["measurement"],
+                       detector=(rep["parameters"].get("detector") or {}).get("value") or "",
                        photons_outside_line_windows=("n/a" if olw["photons_outside_total"] is None
                                                      else olw["photons_outside_total"]),
                        outside_removed="yes" if olw["dropped"] else "no",

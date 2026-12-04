@@ -28,7 +28,8 @@ import numpy as np
 
 from . import __version__, rawstream, tdc, timing
 from .config import AUTO, Resolved, load_config, resolve, source_path
-from .msr_meta import compare_metadata, read_msr_metadata
+from .msr_meta import (compare_metadata, detector_from_filename, normalise_detector,
+                       read_msr_metadata)
 from .ptu_writer import REC_TYPE_HYDRAHARP2_T3, WRAP, new_guid, write_ptu_t3
 
 MARK_LINE_START = 1   # marker bit values (ImgHdr_LineStart = 1 -> bit value 1)
@@ -476,6 +477,7 @@ def _tags(acq: DecodedAcquisition, mode: str, n_records_placeholder: int, n_chan
         ("ImgHdr_SinCorrection", 0),
         # --- provenance (custom tags; ignored by readers that do not know them)
         ("UsrMX_SourceFile", os.path.basename(source)),
+        ("UsrMX_Detector", str(r.values.get("detector") or "unknown")),
         ("UsrMX_OutputMode", mode),
         ("UsrMX_ChannelMeaning",
          "detector element 0..22" if mode == "detector_resolved" else "all elements pooled into channel 0"),
@@ -528,6 +530,7 @@ def _point_tags(acq: DecodedAcquisition, mode: str, n_records_placeholder: int, 
         ("ImgHdr_Dimensions", 1),
         # --- provenance (custom tags; ignored by readers that do not know them)
         ("UsrMX_SourceFile", os.path.basename(source)),
+        ("UsrMX_Detector", str(r.values.get("detector") or "unknown")),
         ("UsrMX_Measurement", "point (time series in one spot; no image)"),
         ("UsrMX_OutputMode", mode),
         ("UsrMX_ChannelMeaning",
@@ -599,12 +602,13 @@ def convert(config_path: str, only_validate_inputs: bool = False,
     source_info = {"path": raw, "container": kind}
     meta = None
     meta_diffs = []
+    det, det_src = choose_detector(cfg, raw)
     if kind == "obf":
         # a streamed .obf carries the event words AND the Imspector parameters of
         # the acquisition; those are the primary metadata (an .msr is optional)
         from .obf import find_event_stream
         es = find_event_stream(raw)         # clear error if this is an image-only OBF
-        meta = read_msr_metadata(raw)
+        meta = read_msr_metadata(raw, det)
         meta["metadata_label"] = "embedded .obf parameters"
         source_info.update({"obf_stack": es.stack_name, "obf_byte_offset": es.byte_offset,
                             "obf_stack_words": es.n_words,
@@ -612,12 +616,15 @@ def convert(config_path: str, only_validate_inputs: bool = False,
     if cfg["input"]["msr"]:
         if not os.path.exists(cfg["input"]["msr"]):
             raise ConversionError(f"msr file not found: {cfg['input']['msr']}")
-        msr_meta = read_msr_metadata(cfg["input"]["msr"])
+        msr_meta = read_msr_metadata(cfg["input"]["msr"], det)
         if meta is None:
             meta = msr_meta
         else:
             meta_diffs = compare_metadata(meta, msr_meta)
     r = resolve(cfg, meta)
+    r.set("detector", meta["detector_stream"] if meta else det, det_src if meta else "config")
+    if meta and len(meta.get("streaming_detectors") or []) > 1:
+        r.set("streaming_detectors", meta["streaming_detectors"], meta.get("metadata_label", ".msr"))
     for d in meta_diffs:
         r.warn(f"embedded .obf parameters and .msr disagree: {d}  (the .msr may belong to "
                "another acquisition; the .obf values are used)")
@@ -719,6 +726,35 @@ def convert(config_path: str, only_validate_inputs: bool = False,
         json.dump(report, f, indent=2)
     _print_report(report)
     return {"report": report, "acq": acq, "cfg": cfg, "meta": meta}
+
+
+def choose_detector(cfg: dict, path: str) -> tuple[str | None, str]:
+    """Which MATRIX detector recorded this event file: (name or None, source).
+    Explicit input.detector wins; otherwise the metadata decides when only one
+    detector streamed; when both streamed, the file name must say it."""
+    want = normalise_detector(cfg["input"].get("detector"))
+    probe = cfg["input"]["obf"] or cfg["input"]["msr"]
+    streams = []
+    if probe and os.path.exists(probe):
+        try:
+            streams = read_msr_metadata(probe).get("streaming_detectors") or []
+        except Exception:
+            streams = []
+    if want:
+        if streams and want not in streams:
+            raise ConversionError(f"input.detector is {want}, but only {streams} streamed in "
+                                  "this acquisition")
+        return want, "config"
+    if len(streams) <= 1:
+        return (streams[0] if streams else None), "metadata (the only streaming detector)"
+    guess = detector_from_filename(path)
+    if guess in streams:
+        return guess, f"file name ({os.path.basename(path)}); {' and '.join(streams)} streamed"
+    raise ConversionError(
+        f"{' and '.join(streams)} both streamed in this acquisition; Imspector writes one event "
+        "file per detector with the same parameters, and the file name does not say which "
+        "detector this one is. Set input.detector: Matrix1 or Matrix2, or keep Imspector's file "
+        "names (Matrix1_... / Matrix2_...) or start the name with M1_ / M2_")
 
 
 def _safe(s):

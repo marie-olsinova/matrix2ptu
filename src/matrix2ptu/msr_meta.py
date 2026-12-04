@@ -10,6 +10,7 @@ disagreement.
 from __future__ import annotations
 
 import os
+import re
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -37,7 +38,12 @@ def _floats(s):
     return [float(v) for v in s.split()] if s else []
 
 
-def read_msr_metadata(path: str) -> dict:
+def read_msr_metadata(path: str, detector: str | None = None) -> dict:
+    """Imspector parameters of an .msr / streamed .obf.  The detector-specific
+    values (delays, firmware, array) are those of `detector` ("Matrix1" or
+    "Matrix2"); by default of the first streaming detector.  When both
+    detectors stream, Imspector writes one event file per detector with the
+    same parameters, so the caller must say which one it is."""
     stacks, _file_docs, _ = read_obf(path)
     params = None
     for st in stacks:
@@ -59,7 +65,10 @@ def read_msr_metadata(path: str) -> dict:
     for name in ("Matrix1", "Matrix2"):
         if g(f"/doc/{name}/data/streaming/enable") == "1":
             streams.append(name)
-    det = streams[0] if streams else "Matrix1"
+    if detector is not None:
+        det = detector
+    else:
+        det = streams[0] if streams else "Matrix1"
 
     channels = []
     i = 0
@@ -97,6 +106,7 @@ def read_msr_metadata(path: str) -> dict:
         "source": path,
         "imspector_version": g("/spec_version") or g("/item[1]/spec_version"),
         "detector_stream": det,
+        "streaming_detectors": streams,
         "firmware": g(f"/hwr/{det}/firmware/bitfile_id"),
         "array_id": g(f"/hwr/{det}/firmware/array_id"),
         # Matrix1 stream-to-disk format: 4 = .raw, 0 = .obf (observed; see OBF_REPORT)
@@ -137,6 +147,24 @@ CROSS_CHECK_KEYS = (
     "bidirectional", "line_frequency_hz", "pixel_dwell_per_pass_s", "line_steps",
     "line_step_repetitions",
 )
+
+
+def normalise_detector(name) -> str | None:
+    """'Matrix2', 'matrix2', 'M2', 2 -> 'Matrix2'; None/'auto' -> None."""
+    if name in (None, "auto", ""):
+        return None
+    m = re.fullmatch(r"(?:matrix|m)?\s*([12])", str(name).strip(), re.I)
+    if not m:
+        raise ValueError(f"unknown detector '{name}'; use Matrix1 or Matrix2")
+    return f"Matrix{m.group(1)}"
+
+
+def detector_from_filename(path: str) -> str | None:
+    """Detector named in a file name: Imspector's default 'Matrix1_...' /
+    'Matrix2_...' or a short 'M1_...' / 'M2_...'.  None if no or both."""
+    name = os.path.basename(path)
+    found = {f"Matrix{d}" for d in re.findall(r"(?:^|[^a-z0-9])(?:matrix|m)([12])(?![0-9])", name, re.I)}
+    return found.pop() if len(found) == 1 else None
 
 
 def compare_metadata(a: dict, b: dict, keys=CROSS_CHECK_KEYS) -> list[str]:

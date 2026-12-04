@@ -29,7 +29,11 @@ DEFAULTS = {
     #   raw: headerless .raw stream file (Matrix1 streaming format 4)
     #   obf: streamed .obf container (Matrix1 streaming format 0); its embedded
     #        Imspector parameters are used as metadata, so msr is optional
-    "input": {"raw": None, "obf": None, "msr": None},
+    #   detector: Matrix1 / Matrix2 / auto.  Needed when both detectors streamed
+    #        (Imspector then writes one event file per detector with identical
+    #        parameters); auto takes it from the metadata (one detector) or from
+    #        the file name (Matrix1_... / M2_...)
+    "input": {"raw": None, "obf": None, "msr": None, "detector": AUTO},
     "output": {
         "directory": "outputs",
         "basename": None,
