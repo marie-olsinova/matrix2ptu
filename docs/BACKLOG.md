@@ -144,8 +144,18 @@ photon for the absolute time and phase. For Matrix it is tttrkit's reconstructio
 * **E. Optional removal of flyback photons.** In the 561 nm STED dataset 14 % of the
   photons arrive during the scanner flyback, apparently with STED blanked (confocal-like
   decay; OBF_REPORT §6.3). Image readers ignore them. Software that histograms a whole
-  file would not. Option idea: `output.drop_outside_line_windows: false` (default keeps all
-  events), reported in the header and conversion report.
+  file would not. *Done 2026-11-30:* `output.drop_outside_line_windows` (default `false`
+  keeps all events). The photons are removed after the pixel assignment, before writing;
+  the count per sequence is always in the conversion report, the choice in the PTU header
+  (`UsrMX_OutsideLineWindows`). Not yet run on the real STED data.
+* **K. Batch conversion:** *done 2026-11-30:* `matrix2ptu batch FOLDER`, shared YAML
+  settings, `.raw` paired with the `.msr` of the same name, summary CSV/JSON.
+* **L. Point measurements (FCS):** *done 2026-12-03:* `scan.measurement: point` (automatic
+  for Imspector scan mode `t`). PTU without image tags, series window from the line marker
+  and 1/line frequency, validation against Imspector's time-series stack (T1, D1, D2).
+  Tested on `M1_FCS_10s_beads` (17/17 checks). Open: free dye in solution (B2), buffer
+  only (B4), the second Matrix, and the 9.8 ppm difference between Imspector's time-series
+  bins and the laser clock (only matters for comparing with Imspector's trace).
 * **F. Pixel reassignment:** *done 2026-10-22 with a bead calibration* (ISM_REPORT.md):
   `ism-calibrate` / `ism-reassign`, event-level reassigned PTUs.
 

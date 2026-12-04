@@ -23,6 +23,14 @@ Checks (all results go into a JSON report and are printed):
   D1  decay histogram (100 ps bins) of the image photons (inside the line
       windows) vs. Imspector cube histogram
   D2  per-element alignment after delay correction
+
+Point measurements (time series in one spot) have no image; instead of
+I1-I4 and D1:
+  T1  time trace from the PTU vs Imspector's time-series stack in the .msr
+      (photon count in the series window, time scale and start of Imspector's
+      bins, correlation of the traces)
+  D1  decay histogram (100 ps bins) of the photons in the series window vs the
+      Imspector stack
 """
 from __future__ import annotations
 
@@ -200,6 +208,169 @@ def flopa_reconstruct(path, r, max_detector=64):
                 "sync_rate": tags["TTResult_SyncRate"]}
 
 
+def read_point_stack(path: str):
+    """Imspector's time-series FLIM stack of a point measurement: (name, array
+    (time points, FLIM bins)), or (None, None) if the file has none."""
+    from .obf import read_obf
+    stacks, _, _ = read_obf(path)
+    for st in stacks:
+        sh = tuple(st.shape)
+        if len(sh) == 4 and sh[0] == 1 and sh[1] == 1 and sh[2] >= 3 and sh[3] > 1:
+            return st.name, st.read_data().reshape(sh[2], sh[3])
+    return None, None
+
+
+def _point_checks(path, f, acq, result, check, out, mk_t, ch_counts, dmax, res, Tg):
+    """T1 / D1 / D2 for a point measurement (pass 2 over the PTU)."""
+    r = acq.r
+    rep = result["report"]
+    name, cube = (None, None)
+    if result["cfg"]["input"]["msr"]:
+        name, cube = read_point_stack(result["cfg"]["input"]["msr"])
+    start = int(mk_t[1][0]) if mk_t[1].size else None
+    win = acq.series_window_pulses
+    stop = win[1]
+    res_ps = res * 1e12
+    nb = int(np.ceil(Tg / res - 1e-3))
+    L = max(nb, dmax + 1)
+    n_chan = ch_counts.size
+    h2 = np.zeros(n_chan * L, np.int64)
+    dec = np.zeros(0, np.int64)
+    if cube is not None and start is not None:
+        trace_ref = cube.sum(-1).astype(np.int64)
+        C = np.concatenate([[0], np.cumsum(trace_ref)])
+        # ranks of the photons that close Imspector's bins (about 1000 bin
+        # edges, any bin width), without the first and last bin
+        n_ref = trace_ref.size
+        step = max(1, n_ref // 1000)
+        idx = np.arange(step, n_ref - step + 1, step)
+    n_before = None
+    n_in = 0
+    seen = 0
+    rank_t = None
+    for _, d, t in iter_ptu_records(path):
+        is_ph = (d["channel"] >= 0) & (d["marker"] == 0)
+        tp = t[is_ph]
+        dt_ph = d["dtime"][is_ph].astype(np.int64)
+        inside = np.ones(tp.size, bool)
+        if start is not None:
+            inside &= tp >= start
+        if stop is not None:
+            inside &= tp < stop
+        n_in += int(inside.sum())
+        hb = np.bincount((dt_ph[inside] * res_ps // 100).astype(np.int64))
+        if hb.size > dec.size:
+            hb[:dec.size] += dec
+            dec = hb
+        else:
+            dec[:hb.size] += hb
+        if f["mode"] == "detector_resolved" and n_chan:
+            h2 += np.bincount(d["channel"][is_ph].astype(np.int64) * L + dt_ph, minlength=h2.size)
+        if cube is not None and start is not None:
+            if n_before is None:
+                n_before = 0
+            if rank_t is None:
+                rank_t = np.full(idx.size, -1.0)
+            # photons before the start marker are all in the first blocks
+            n_before += int((tp < start).sum())
+            # time (in pulses, with micro time) of the photon with rank C[idx] (1-based)
+            # counted from the series start
+            ranks = C[idx] + n_before - 1
+            m = (ranks >= seen) & (ranks < seen + tp.size)
+            if m.any():
+                j = ranks[m] - seen
+                rank_t[m] = (tp[j] - start) + (dt_ph[j] + 0.5) * res / Tg
+        seen += tp.size
+
+    if cube is not None and start is not None:
+        tr_total = int(C[-1])
+        diff = n_in - tr_total
+        ok = rank_t >= 0
+        tt = rank_t[ok] * Tg
+        w, b = np.polyfit(idx[ok], tt, 1)
+        resid = tt - (w * idx[ok] + b)
+        bin_nominal = (stop - start) * Tg / n_ref if stop is not None else r["pixel_dwell_us"] * 1e-6
+        ppm = (w / bin_nominal - 1) * 1e6
+        # traces in 10 ms bins on Imspector's time scale (fitted), PTU vs .msr
+        nb10 = max(1, int(round(10e-3 / bin_nominal)))
+        k = n_ref // nb10
+        ref10 = trace_ref[:k * nb10].reshape(k, nb10).sum(1)
+        edges = (b + w * nb10 * np.arange(k + 1)) / Tg + start
+        own10 = np.zeros(k, np.int64)
+        for _, d, t in iter_ptu_records(path):
+            is_ph = (d["channel"] >= 0) & (d["marker"] == 0)
+            tp = t[is_ph] + (d["dtime"][is_ph] + 0.5) * res / Tg
+            own10 += np.histogram(tp, bins=edges)[0]
+        c = _corr(own10, ref10)
+        end_gap = end_photons = None
+        if stop is not None:
+            end_gap = (stop - start) * Tg - (b + w * n_ref)
+            k_end = min(1000, n_ref)
+            end_photons = end_gap * trace_ref[-k_end:].sum() / (k_end * w)
+        rel10 = float(np.abs(own10 - ref10).sum() / max(ref10.sum(), 1))
+        passed = abs(diff) <= max(10, 2e-5 * tr_total + 2 * abs(end_photons or 0)) and float(np.abs(resid).max()) < 20e-6 and c > 0.999
+        check(f"T1 time trace vs .msr '{name}'", passed,
+              f"photons in the series window: PTU {n_in}, Imspector {tr_total} (diff {diff}"
+              + (f"; Imspector's last bin ends {end_gap*1e6:+.1f} us before the window end, "
+                 f"~{end_photons:.0f} photons expected there" if end_gap is not None else "")
+              + "); "
+              f"Imspector's {n_ref} time bins: {w*1e6:.5f} us each on the PTU time scale "
+              f"({ppm:+.2f} ppm vs {bin_nominal*1e6:.5f} us), first bin starts {b*1e6:+.2f} us "
+              f"from the line marker, residual rms {resid.std()*1e6:.2f} us (max "
+              f"{np.abs(resid).max()*1e6:.2f} us); 10 ms traces r = {c:.5f}, sum|diff| "
+              f"{rel10*100:.3f} %")
+        out["point_time_scale"] = {"imspector_bin_s": float(w), "ppm_vs_nominal": float(ppm),
+                                   "start_offset_s": float(b), "residual_rms_s": float(resid.std())}
+        if abs(ppm) > 2:
+            out["notes"].append(
+                f"Imspector's time-series bins are {ppm:+.2f} ppm off the nominal "
+                f"{bin_nominal*1e6:g} us on the PTU time scale (laser frequency "
+                f"{r['laser_frequency_hz']:.1f} Hz, {r.source['laser_frequency_hz'].split(' (')[0]}). "
+                "The two clocks differ by this much; irrelevant for FCS/FLIM, but bin-by-bin "
+                "comparisons with Imspector's trace must use the fitted bin width.")
+        # D1 decay
+        H = cube.sum(0).astype(float)
+        fb = H.size
+        h = np.zeros(fb, np.int64)
+        h[:min(fb, dec.size)] = dec[:fb]
+        hn, Hn = h / h.sum(), H / H.sum()
+        l1 = float(np.abs(hn - Hn).sum())
+        chi = float((((h - H * h.sum() / H.sum()) ** 2) / np.maximum(H * h.sum() / H.sum(), 1)).mean())
+        check(f"D1 decay vs .msr '{name}'", l1 < 0.03,
+              f"photons in the series window; peak bin PTU {int(h.argmax())} / Imspector "
+              f"{int(H.argmax())} (100 ps bins); normalised L1 distance {l1:.4f}; chi2/bin {chi:.2f}")
+    elif result["cfg"]["input"]["msr"]:
+        check("T1 time trace vs .msr", None, "the .msr has no time-series FLIM stack with at least 3 time points; not compared")
+    else:
+        out["notes"].append("no .msr given: time trace and decay not compared with Imspector")
+    out["notes"].append(
+        f"point measurement: {n_in} photons in the series window; "
+        f"{rep['derived']['photons_outside_line_windows']['photons_outside_total']} outside it "
+        "in the source (before the start marker / after the series)")
+    if f["mode"] == "detector_resolved":
+        _element_alignment(h2, n_chan, L, nb, ch_counts, res_ps, check, out)
+
+
+def _element_alignment(h2, n_chan, L, nb, ch_counts, res_ps, check, out):
+    h2 = h2.reshape(n_chan, L).astype(float)
+    ref_h = h2.sum(0)
+    shifts, weights = [], []
+    for e in np.flatnonzero(ch_counts):
+        hh = h2[e]
+        cc = np.fft.irfft(np.fft.rfft(ref_h) * np.conj(np.fft.rfft(hh)), n=nb)
+        sft = int(np.argmax(cc))
+        sft = sft if sft < nb / 2 else sft - nb
+        shifts.append(sft * res_ps)
+        weights.append(hh.sum())
+    shifts = np.array(shifts)
+    w = np.array(weights)
+    spread = float(np.sqrt(np.average((shifts - np.average(shifts, weights=w)) ** 2, weights=w)))
+    check("D2 element alignment", spread < 100,
+          f"residual per-element offsets after delay correction: weighted rms {spread:.0f} ps, "
+          f"range {shifts.min():.0f}..{shifts.max():.0f} ps (weak elements are noisier)")
+    out["element_residual_offsets_ps"] = shifts.tolist()
+
+
 def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) -> dict:
     acq: DecodedAcquisition = result["acq"]
     if acq.t is None:
@@ -217,15 +388,26 @@ def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) 
         log(f"[{flag}] {name}: {detail}")
 
     nseq = len(r["sequences"])
+    point = acq.point
     unit = sum(s["line_accumulation"] for s in r["sequences"])
-    raw_img = image_from_raw(acq)
-    raw_img_p = image_from_raw(acq, use_pulses=True)
+    raw_img = None if point else image_from_raw(acq)
+    raw_img_p = None if point else image_from_raw(acq, use_pulses=True)
 
     cubes = {}
-    if meta is not None and result["cfg"]["input"]["msr"]:
+    if meta is not None and result["cfg"]["input"]["msr"] and not point:
         from .msr_meta import read_flim_stacks
         cubes = read_flim_stacks(result["cfg"]["input"]["msr"])
 
+    olw = rep["derived"].get("photons_outside_line_windows") or {}
+    if olw.get("dropped") and point:
+        out["notes"].append(
+            f"{olw['photons_outside_total']} photons outside the series window were removed "
+            "before writing (output.drop_outside_line_windows: true)")
+    elif olw.get("dropped"):
+        out["notes"].append(
+            f"{olw['photons_outside_total']} photons outside the line windows were removed "
+            "before writing (output.drop_outside_line_windows: true); the checks compare the "
+            "PTU with the remaining photons")
     for f in rep["outputs"]:
         path = f["file"]
         log(f"validating {path}")
@@ -318,6 +500,9 @@ def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) 
         if not combined:
             out["notes"].append(f"{path}: per-sequence file, image checks done on combined files only")
             continue
+        if point:
+            if m_counts[2]:
+                check("S2 point measurement", False, f"{m_counts[2]} LineStop markers in a point file")
         # ---- S3 exact round trip
         same = same and n_ph == acq.pulse.size
         if same:
@@ -337,6 +522,10 @@ def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) 
                   f"rms {dres_m.std():.2f} ps (bin {res*1e12:g} ps; expected limit = half a bin)")
         else:
             check("S4 timing preservation", False, "not evaluated: S3 failed")
+
+        if point:
+            _point_checks(path, f, acq, result, check, out, mk_t, ch_counts, dmax, res, Tg)
+            continue
 
         # ---- pass 2: images and histograms (I1, D1, D2)
         seq_pattern = acq.seq_of_pass
@@ -382,11 +571,12 @@ def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) 
 
         for i in range(nseq):
             tot = n_in[i] + n_out[i]
-            if tot:
+            if n_out[i]:
                 out["notes"].append(
                     f"sequence {i}: {int(n_out[i])} photons ({n_out[i]/tot*100:.2f}%) after the "
-                    "first line start but outside the line windows (flyback); kept in the PTU, "
-                    "not part of the image, excluded from D1")
+                    "first line start but outside the line windows (flyback); in the PTU "
+                    "(output.drop_outside_line_windows: false), not part of the image, "
+                    "excluded from D1")
         # ---- I1 own reconstruction from PTU vs raw
         same_p = np.array_equal(img_ptu, raw_img_p)
         d = np.abs(img_ptu - raw_img).sum()
@@ -463,28 +653,13 @@ def validate(result: dict, tif_path: str | None = None, run_flopa: bool = True) 
                       f"r = {_corr(img_ptu[0], tif):.4f}")
         # ---- D2 element alignment
         if f["mode"] == "detector_resolved":
-            h2 = h2.reshape(n_chan, L).astype(float)
-            ref_h = h2.sum(0)
-            shifts, weights = [], []
-            for e in np.flatnonzero(ch_counts):
-                hh = h2[e]
-                cc = np.fft.irfft(np.fft.rfft(ref_h) * np.conj(np.fft.rfft(hh)), n=nb)
-                sft = int(np.argmax(cc))
-                sft = sft if sft < nb / 2 else sft - nb
-                shifts.append(sft * res_ps)
-                weights.append(hh.sum())
-            shifts = np.array(shifts)
-            w = np.array(weights)
-            spread = float(np.sqrt(np.average((shifts - np.average(shifts, weights=w)) ** 2, weights=w)))
-            check("D2 element alignment", spread < 100,
-                  f"residual per-element offsets after delay correction: weighted rms {spread:.0f} ps, "
-                  f"range {shifts.min():.0f}..{shifts.max():.0f} ps (weak elements are noisier)")
-            out["element_residual_offsets_ps"] = shifts.tolist()
+            _element_alignment(h2, n_chan, L, nb, ch_counts, res_ps, check, out)
 
     out_dir = result["cfg"]["output"]["directory"]
     base = os.path.splitext(os.path.basename(rep["outputs"][0]["file"]))[0].rsplit("_", 2)[0] \
         if rep["outputs"] else "validation"
-    np.save(os.path.join(out_dir, "raw_image.npy"), raw_img)
+    if raw_img is not None:
+        np.save(os.path.join(out_dir, "raw_image.npy"), raw_img)
     with open(os.path.join(out_dir, "validation_report.json"), "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=2)
     n_fail = sum(1 for c in out["checks"] if c["passed"] is False)

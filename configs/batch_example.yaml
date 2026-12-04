@@ -1,0 +1,28 @@
+# Shared settings for `matrix2ptu batch FOLDER --config configs/batch_example.yaml`.
+#
+# The batch finds the input files itself, so there is no `input` section:
+#   * every streamed .obf in the folder (its own parameters are the metadata;
+#     an .msr with the same name is used as a cross-check),
+#   * every .raw in the folder, together with the .msr of the same name
+#     (Cell1.raw + Cell1.msr). A .raw without its .msr fails unless all
+#     scan/acquisition/timing values are given below.
+# Each acquisition gets its own output folder <out>/<file name>/.
+#
+# Everything set here applies to EVERY file of the batch. Keep the scan,
+# acquisition and timing values on `auto` (taken from each file's own
+# .obf/.msr) unless they really are the same for all files.
+
+output:
+  modes: [detector_resolved, pooled]   # write only one of them to halve the disk space
+  split_sequences: false               # true: one PTU per sequence (e.g. for SymPhoTime)
+  overwrite: false                     # or use --overwrite on the command line
+  # true: photons outside the line windows (before the first line start and
+  # during the scanner flyback) are not written. Recommended for STED
+  # sequences analysed with whole-file decays or for FCS of image data.
+  drop_outside_line_windows: false
+
+timing:
+  microtime_resolution_ps: 5           # PTU micro-time bin; does not change the file size
+  # For dim acquisitions (< ~1000 photons in some element), give a TDC table
+  # from a bright acquisition of the same session:
+  # tdc_calibration_file: D:/data/2026-11-30/matrix2ptu_out/Beads/Beads_tdc_calibration.npz

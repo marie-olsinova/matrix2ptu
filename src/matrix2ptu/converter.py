@@ -11,6 +11,11 @@ Steps (each documented in docs/REPORT.md):
      PTU readers need one)
   6. write PTU (HydraHarp-v2 T3 records), detector-resolved and/or pooled,
      optionally one file per acquisition sequence.
+
+Point measurements (scan.measurement: point, Imspector scan mode "t", e.g. FCS)
+skip the image steps: no pixels, no LineStop markers.  The stream's own frame
+and line-start markers (one each, at the start of the series) are written as
+they are; every photon keeps its laser pulse index and micro time.
 """
 from __future__ import annotations
 
@@ -111,8 +116,12 @@ class DecodedAcquisition:
         if n_pix_mk:
             r.warn(f"{n_pix_mk} pixel markers present; they are kept in the report but pixel "
                    "positions are computed from line start + dwell time")
-        if self.line_t.size < 2:
-            raise ConversionError("fewer than 2 line markers in the stream; cannot reconstruct an image")
+        self.point = r["measurement"] == "point"
+        if self.line_t.size < 2 and not self.point:
+            raise ConversionError(
+                f"{self.line_t.size} line marker(s) in the stream; an image needs at least 2. "
+                "If this is a point measurement (time series in one spot, e.g. FCS), set "
+                "scan.measurement: point")
 
         # --- laser frequency / time base ---------------------------------------------
         self._resolve_time_base(meta)
@@ -133,7 +142,7 @@ class DecodedAcquisition:
         ph_all = np.empty(n, np.float64) if keep_validation_data else None
         # scan markers are located in the same sweep as the photons (the pulse
         # train is recomputed block by block, so one sweep is much cheaper than two)
-        off_ticks = r["line_start_offset_us"] * 1e-6 / self.tick_s
+        off_ticks = r.values.get("line_start_offset_us", 0.0) * 1e-6 / self.tick_s
         mk_t = np.concatenate([self.line_t + off_ticks, self.frame_t])
         mk_order = np.argsort(mk_t, kind="stable")
         mk_pulse = np.empty(mk_t.size, np.int64)
@@ -189,9 +198,19 @@ class DecodedAcquisition:
         # --- markers in pulse units ---------------------------------------------------
         self.line_pulse = mk_pulse[:self.line_t.size]
         self.frame_pulse = mk_pulse[self.line_t.size:]
+        pt.release()            # the pulse train is no longer needed; free its memory
+        if self.point:
+            # no image: no line windows, no LineStop markers, no line passes
+            self.line_len_pulses = 0
+            self.stop_pulse = np.empty(0, np.int64)
+            self.pass_of_photon = None
+            self.seq_of_pass = np.zeros(0, np.int64)
+            drop = bool(cfg["output"]["drop_outside_line_windows"])
+            r.set("drop_outside_line_windows", drop, "config")
+            self._point_window(drop)
+            return
         self.line_len_pulses = int(round(r["pixels_x"] * r["pixel_dwell_us"] * 1e-6 / self.Tp))
         self.stop_pulse = self.line_pulse + self.line_len_pulses
-        pt.release()            # the pulse train is no longer needed; free its memory
 
         # line pass index and sequence for every photon (validation / split)
         self.pass_of_photon = np.empty(self.pulse.size, np.int32)
@@ -200,19 +219,128 @@ class DecodedAcquisition:
                 self.line_pulse, self.pulse[s0:s0 + self.BLOCK], side="right") - 1
         self.seq_of_pass = self._sequence_pattern(self.line_pulse.size)
         self._check_scan_structure()
+        drop = bool(cfg["output"]["drop_outside_line_windows"])
+        r.set("drop_outside_line_windows", drop, "config")
+        self._select_line_windows(drop)
 
     # ------------------------------------------------------------------------- #
+    def _select_line_windows(self, drop: bool):
+        """Count photons outside the line windows [LineStart, LineStop): before
+        the first line start, and after each line pass (scanner flyback).  With
+        drop=True they are also removed from the per-photon arrays, so that no
+        output file contains them.  Image readers ignore them in either case."""
+        seqs = self.r["sequences"]
+        before = 0
+        after = np.zeros(len(seqs), np.int64)
+        keep = np.empty(self.pulse.size, bool) if drop else None
+        for s0 in range(0, self.pulse.size, self.BLOCK):
+            k = self.pass_of_photon[s0:s0 + self.BLOCK]
+            kk = np.clip(k, 0, None)
+            inside = (k >= 0) & (self.pulse[s0:s0 + self.BLOCK] < self.stop_pulse[kk])
+            before += int((k < 0).sum())
+            out = (k >= 0) & ~inside
+            after += np.bincount(self.seq_of_pass[kk[out]], minlength=len(seqs))
+            if drop:
+                keep[s0:s0 + self.BLOCK] = inside
+        n_total = int(self.pulse.size)
+        n_out = before + int(after.sum())
+        self.outside_line_windows = {
+            "dropped": drop,
+            "photons_before_first_line_start": before,
+            "photons_after_line_window_per_sequence": [
+                {"sequence": i, "name": s["name"], "photons": int(c)} for i, (s, c) in enumerate(zip(seqs, after))],
+            "photons_outside_total": n_out,
+            "fraction_of_photons": n_out / n_total if n_total else 0.0,
+        }
+        if n_out:
+            log(f"  {n_out} photons ({100 * n_out / n_total:.2f} %) lie outside the line windows "
+                f"(before the first line: {before}; flyback: {int(after.sum())}); "
+                + ("removed (output.drop_outside_line_windows: true)" if drop else "kept in the PTU"))
+        if drop and n_out:
+            self.pulse = self.pulse[keep]
+            self.dtime = self.dtime[keep]
+            self.element = self.element[keep]
+            self.pass_of_photon = self.pass_of_photon[keep]
+            if self.t is not None:
+                self.t = self.t[keep]
+                self.phase = self.phase[keep]
+
+    # ------------------------------------------------------------------------- #
+    def _point_window(self, drop: bool):
+        """Series window of a point measurement: [line marker, line marker +
+        1/line frequency).  Imspector records the time series in this window
+        (its line frequency is 1 / series length); photons before and after it
+        are counted, and removed with drop=True.  The photons are sorted by
+        pulse, so the window is one slice."""
+        r = self.r
+        n = int(self.pulse.size)
+        if self.line_pulse.size != 1 or self.frame_pulse.size != 1:
+            r.warn(f"point measurement with {self.line_pulse.size} line and {self.frame_pulse.size} "
+                   "frame markers (expected one each, at the start of the series); they are "
+                   "written to the PTU as they are")
+        f_line = r["line_frequency_hz_msr"]
+        start = int(self.line_pulse[0]) if self.line_pulse.size else None
+        stop = None
+        if start is not None and f_line and np.isfinite(f_line) and f_line > 0:
+            stop = start + int(round(1.0 / f_line / self.Tp))
+        i0 = int(np.searchsorted(self.pulse, start)) if start is not None else 0
+        i1 = int(np.searchsorted(self.pulse, stop)) if stop is not None else n
+        self.series_window_pulses = (start, stop)
+        self.outside_line_windows = {
+            "dropped": bool(drop and (i0 or i1 < n)),
+            "window": "point measurement: [line marker, line marker + 1/line frequency)"
+                      if stop is not None else
+                      "point measurement: from the line marker on (series length unknown)",
+            "photons_before_series_start": i0,
+            "photons_after_series_end": n - i1,
+            "photons_outside_total": i0 + n - i1,
+            "fraction_of_photons": (i0 + n - i1) / n if n else 0.0,
+        }
+        if start is not None:
+            r.set("series_start_s", float(start * self.Tp),
+                  "measured (line marker, from the first laser pulse of the stream)")
+        if stop is not None:
+            dur = (stop - start) * self.Tp
+            r.set("series_length_s", float(dur), "1 / line frequency (Imspector)")
+        else:
+            dur = float((self.pulse[-1] - (start or self.pulse[0]) + 1) * self.Tp) if n else 0.0
+            r.set("series_length_s", dur, "measured (start marker to last photon)")
+        r.set("mean_count_rate_cps", (i1 - i0) / dur if dur else 0.0,
+              "measured (photons in the series window, all elements)")
+        log(f"  point measurement: {i1 - i0} photons in the {dur:.4f} s series "
+            f"({(i1 - i0) / dur / 1e6 if dur else 0:.3f} M/s); outside it: {i0} before, {n - i1} after"
+            + (" -> removed (output.drop_outside_line_windows: true)" if drop and (i0 or i1 < n) else ""))
+        if drop and (i0 or i1 < n):
+            sl = slice(i0, i1)
+            self.pulse = self.pulse[sl].copy()
+            self.dtime = self.dtime[sl].copy()
+            self.element = self.element[sl].copy()
+            if self.t is not None:
+                self.t = self.t[sl].copy()
+                self.phase = self.phase[sl].copy()
+
     def _resolve_time_base(self, meta):
         r, pt = self.r, self.pt
         tpp = pt.ticks_per_pulse()
-        # mean line-marker interval, excluding frame gaps (> 1% off the median);
-        # the mean avoids the 1-tick quantisation of individual intervals
-        iv = np.diff(self.line_t)
-        iv = iv[np.abs(iv / np.median(iv) - 1) < 0.01]
-        pulses_per_line = float(iv.mean()) / tpp
         f_line = r["line_frequency_hz_msr"]
         f_user = r["laser_frequency_hz"]
-        f_from_lines = pulses_per_line * f_line if f_line else None
+        pulses_per_line = f_from_lines = None
+        if self.line_t.size >= 2:
+            # mean line-marker interval, excluding frame gaps (> 1% off the median);
+            # the mean avoids the 1-tick quantisation of individual intervals
+            iv = np.diff(self.line_t)
+            iv = iv[np.abs(iv / np.median(iv) - 1) < 0.01]
+            pulses_per_line = float(iv.mean()) / tpp
+            f_from_lines = pulses_per_line * f_line if f_line else None
+        m = meta or {}
+        inp = m.get("sync_source_input")
+        ext = m.get("ext_frequencies_hz") or []
+        f_ext = None
+        if inp not in (None, "-1") and ext:
+            try:
+                f_ext = float(ext[int(inp)])
+            except (ValueError, IndexError):
+                pass
         if f_user not in (AUTO, None):
             f = float(f_user)
             src = "config"
@@ -223,6 +351,14 @@ class DecodedAcquisition:
             f = f_from_lines
             src = ("derived: (laser pulses per line-marker interval, from the sync channel) x "
                    "(line frequency from .msr)")
+        elif self.point and f_ext:
+            f = f_ext
+            src = ("Imspector-measured frequency of the external sync input (point measurement: "
+                   "no line markers to derive it from)")
+        elif self.point and m.get("sync_frequency_hz"):
+            f = float(m["sync_frequency_hz"])
+            src = ("nominal internal sync setting (point measurement: no line markers to derive it "
+                   "from; the time scale is as accurate as the laser oscillator, ppm level)")
         else:
             f = 40e6
             src = "DEFAULT nominal 40 MHz (no .msr, no config value) - verify!"
@@ -231,27 +367,22 @@ class DecodedAcquisition:
         r.set("laser_frequency_hz", f, src)
         if meta:
             nominal = meta.get("sync_frequency_hz")
-            ext = meta.get("ext_frequencies_hz") or []
-            inp = meta.get("sync_source_input")
             ms = meta.get("metadata_label", ".msr metadata")
             r.set("msr_sync_source_input", inp, ms)
             r.set("msr_ext_frequencies_hz", ext, ms)
             if inp not in (None, "-1") and ext:
                 # external sync: Imspector's measured frequency of that input
-                try:
-                    measured = ext[int(inp)]
-                    if abs(measured / f - 1) > 2e-6:
-                        r.warn(f"laser frequency {f:.1f} Hz vs Imspector-measured external sync "
-                               f"{measured:.1f} Hz differ by {1e6*(measured/f-1):.2f} ppm")
-                except (ValueError, IndexError):
-                    pass
+                if f_ext and abs(f_ext / f - 1) > 2e-6:
+                    r.warn(f"laser frequency {f:.1f} Hz vs Imspector-measured external sync "
+                           f"{f_ext:.1f} Hz differ by {1e6*(f_ext/f-1):.2f} ppm")
             elif nominal and abs(nominal / f - 1) > 2e-6:
                 r.warn(f"laser frequency {f:.1f} Hz differs from the internal sync setting "
                        f"{nominal:.0f} Hz by {1e6*(nominal/f-1):.2f} ppm")
         self.Tp = 1.0 / f
         self.tick_s = self.Tp / tpp
         r.set("coarse_tick_ns", self.tick_s * 1e9, "measured (sync channel + laser frequency)")
-        r.set("pulses_per_line_marker_interval", pulses_per_line, "measured")
+        if pulses_per_line is not None:
+            r.set("pulses_per_line_marker_interval", pulses_per_line, "measured")
         r.set("sync_jitter_ps_rms", pt.jitter_ticks_rms * self.tick_s * 1e12,
               "measured (per sync record, before smoothing)")
 
@@ -306,6 +437,8 @@ def _tags(acq: DecodedAcquisition, mode: str, n_records_placeholder: int, n_chan
           pix_y: int, seq_desc: str, source: str, comment: str, hw_type: str):
     r = acq.r
     acq_time_ms = float((acq.pulse.max() if acq.pulse.size else 0) * acq.Tp * 1e3)
+    if acq.point:
+        return _point_tags(acq, mode, n_records_placeholder, n_channels, source, comment, hw_type)
     tags = [
         ("File_GUID", new_guid()),
         ("File_CreatingTime", dt.datetime.now()),
@@ -350,12 +483,66 @@ def _tags(acq: DecodedAcquisition, mode: str, n_records_placeholder: int, n_chan
         ("UsrMX_LineOrder", "line_interleaved: per y-line, sequences in order, each repeated line_accumulation times"),
         ("UsrMX_DwellConvention", "ImgHdr_TimePerPixel is per line pass"),
         ("UsrMX_LineStopSynthesized", True),
+        ("UsrMX_OutsideLineWindows",
+         "removed (photons before the first line start and during flyback are not in this file)"
+         if r["drop_outside_line_windows"] else
+         "kept (photons before the first line start and during flyback are in this file)"),
         ("UsrMX_TdcCalibration", acq.cal.method),
         ("UsrMX_LaserFreqSource", str(r.source["laser_frequency_hz"])[:200]),
         ("UsrMX_ElementDelaysApplied", bool(r["apply_element_delays"])),
         ("UsrMX_CommonDelay_ps", float(r["common_delay_ps"])),
         ("UsrMX_SyncJitter_ps", float(r["sync_jitter_ps_rms"])),
     ]
+    for i, d in enumerate(r["element_delays_ps"]):
+        tags.append(("UsrMX_ElementDelay_ps", float(d), i))
+    return tags
+
+
+def _point_tags(acq: DecodedAcquisition, mode: str, n_records_placeholder: int, n_channels: int,
+                source: str, comment: str, hw_type: str):
+    """Header of a point measurement: Measurement_SubMode 1 (point), no image tags."""
+    r = acq.r
+    acq_time_ms = float((acq.pulse.max() if acq.pulse.size else 0) * acq.Tp * 1e3)
+    tags = [
+        ("File_GUID", new_guid()),
+        ("File_CreatingTime", dt.datetime.now()),
+        ("File_Comment", comment),
+        ("CreatorSW_Name", "matrix2ptu"),
+        ("CreatorSW_Version", __version__),
+        ("Measurement_Mode", 3),
+        ("Measurement_SubMode", 1),       # point (no image)
+        ("HW_Type", hw_type),
+        ("HW_InpChannels", n_channels + 1),
+        ("HW_Markers", 4),
+        ("MeasDesc_BinningFactor", 1),
+        ("MeasDesc_Offset", 0),
+        ("MeasDesc_GlobalResolution", float(acq.Tp)),
+        ("MeasDesc_Resolution", float(r["microtime_resolution_ps"] * 1e-12)),
+        ("MeasDesc_AcquisitionTime", int(round(acq_time_ms))),
+        ("TTResult_SyncRate", int(round(1.0 / acq.Tp))),
+        ("TTResult_StopReason", 0),
+        ("TTResult_NumberOfRecords", int(n_records_placeholder)),
+        ("TTResultFormat_TTTRRecType", REC_TYPE_HYDRAHARP2_T3),
+        ("TTResultFormat_BitsPerRecord", 32),
+        ("TTResultFormat_WrapAround", WRAP),
+        ("ImgHdr_Dimensions", 1),
+        # --- provenance (custom tags; ignored by readers that do not know them)
+        ("UsrMX_SourceFile", os.path.basename(source)),
+        ("UsrMX_Measurement", "point (time series in one spot; no image)"),
+        ("UsrMX_OutputMode", mode),
+        ("UsrMX_ChannelMeaning",
+         "detector element 0..22" if mode == "detector_resolved" else "all elements pooled into channel 0"),
+        ("UsrMX_Sequences", r["sequences"][0]["name"]),
+        ("UsrMX_Markers", "marker 1 (bit value 1) = Imspector line marker, marker 3 (bit value 4) = "
+                          "frame marker, both from the stream; they mark the start of the series"),
+        ("UsrMX_TdcCalibration", acq.cal.method),
+        ("UsrMX_LaserFreqSource", str(r.source["laser_frequency_hz"])[:200]),
+        ("UsrMX_ElementDelaysApplied", bool(r["apply_element_delays"])),
+        ("UsrMX_CommonDelay_ps", float(r["common_delay_ps"])),
+        ("UsrMX_SyncJitter_ps", float(r["sync_jitter_ps_rms"])),
+    ]
+    if r["pixel_dwell_us"]:
+        tags.append(("UsrMX_ImspectorBin_us", float(r["pixel_dwell_us"])))
     for i, d in enumerate(r["element_delays_ps"]):
         tags.append(("UsrMX_ElementDelay_ps", float(d), i))
     return tags
@@ -398,10 +585,13 @@ def _assemble(acq: DecodedAcquisition, photon_mask: np.ndarray | None, pooled: b
 
 
 def convert(config_path: str, only_validate_inputs: bool = False,
-            keep_validation_data: bool = False) -> dict:
+            keep_validation_data: bool = False, cfg: dict | None = None) -> dict:
     """Run the conversion.  keep_validation_data=True keeps the per-photon
-    arrays that validate.validate() needs (16 bytes/photon more memory)."""
-    cfg = load_config(config_path)
+    arrays that validate.validate() needs (16 bytes/photon more memory).
+    cfg: an already merged configuration (batch mode); config_path is then only
+    recorded in the report."""
+    if cfg is None:
+        cfg = load_config(config_path)
     raw = source_path(cfg)
     kind = "obf" if cfg["input"]["obf"] else "raw"
     if not os.path.exists(raw):
@@ -448,8 +638,8 @@ def convert(config_path: str, only_validate_inputs: bool = False,
                 raise ConversionError(f"unknown output mode '{mode}'")
             pooled = mode == "pooled"
             n_ch = 1 if pooled else int(acq.element.max()) + 1
-            targets = [(None, None, None, r["pixels_y"], seq_desc, "")]
-            if cfg["output"]["split_sequences"] and len(seqs) > 1:
+            targets = [(None, None, None, None if acq.point else r["pixels_y"], seq_desc, "")]
+            if cfg["output"]["split_sequences"] and len(seqs) > 1 and not acq.point:
                 targets = []
                 for i, s in enumerate(seqs):
                     pm = acq.seq_of_pass == i
@@ -465,9 +655,16 @@ def convert(config_path: str, only_validate_inputs: bool = False,
                 fname = os.path.join(out_dir, f"{base}_{mode}{suffix}.ptu")
                 if os.path.exists(fname) and not cfg["output"]["overwrite"]:
                     raise ConversionError(f"{fname} exists; set output.overwrite: true")
-                comment = (f"Converted from {os.path.basename(raw)} by matrix2ptu {__version__}. "
-                           f"Mode {mode}. Sequences {sdesc}. LineStop markers synthesised at "
-                           f"line start + {r['pixels_x']} x {r['pixel_dwell_us']} us.")
+                if acq.point:
+                    comment = (f"Converted from {os.path.basename(raw)} by matrix2ptu {__version__}. "
+                               f"Mode {mode}. Point measurement (time series in one spot, "
+                               f"channel {seqs[0]['name']}); no image.")
+                else:
+                    comment = (f"Converted from {os.path.basename(raw)} by matrix2ptu {__version__}. "
+                               f"Mode {mode}. Sequences {sdesc}. LineStop markers synthesised at "
+                               f"line start + {r['pixels_x']} x {r['pixel_dwell_us']} us."
+                               + (" Photons outside the line windows (flyback) removed."
+                                  if r["drop_outside_line_windows"] else ""))
                 tags = _tags(acq, mode, 0, n_ch, pix_y, sdesc, raw, comment,
                              cfg["output"]["hw_type"])     # record count patched on write
                 if kind == "obf":
@@ -487,10 +684,10 @@ def convert(config_path: str, only_validate_inputs: bool = False,
                     "records": int(n_rec), "photons": n_ph,
                     "photons_per_channel": per_ch,
                     "line_start_markers": int(acq.line_pulse.size if pm is None else pm.sum()),
-                    "line_stop_markers": int(acq.line_pulse.size if pm is None else pm.sum()),
+                    "line_stop_markers": int(acq.stop_pulse.size if pm is None else pm.sum()),
                     "frame_markers": int(acq.frame_pulse.size),
                     "overflow_records": int(n_rec - n.size),
-                    "img_pix_y": int(pix_y),
+                    "img_pix_y": None if acq.point else int(pix_y),
                 }
                 files.append(info)
                 del n, c, d, s
@@ -504,6 +701,7 @@ def convert(config_path: str, only_validate_inputs: bool = False,
         "raw_summary": acq.summary,
         "parameters": {k: {"value": _jsonable(v), "source": r.source.get(k)} for k, v in r.values.items()},
         "derived": {
+            "measurement": r["measurement"],
             "laser_period_ns": acq.Tp * 1e9,
             "microtime_bins_per_period": acq.n_bins,
             "line_length_pulses": acq.line_len_pulses,
@@ -512,6 +710,7 @@ def convert(config_path: str, only_validate_inputs: bool = False,
             "photons_dropped_outside_sync_range": acq.n_dropped_outside_sync,
             "records_excluded_other_elements": acq.excluded_other_elements,
             "missing_sync_records_bridged": acq.pt.n_missing_sync,
+            "photons_outside_line_windows": acq.outside_line_windows,
         },
         "warnings": r.warnings,
         "outputs": files,

@@ -36,11 +36,22 @@ DEFAULTS = {
         "modes": ["detector_resolved", "pooled"],
         "split_sequences": False,
         "overwrite": False,
+        # true: photons outside the line windows [LineStart, LineStop) are not
+        # written (before the first line start, and during the scanner flyback).
+        # Point measurements: photons outside the series [start marker, start +
+        # 1/line frequency) are not written (dark counts before / after it).
+        # Default false keeps every recorded event; image readers ignore them.
+        "drop_outside_line_windows": False,
         # PTU HW_Type string. Honest default; if SymPhoTime refuses the file,
         # try the string Imspector writes for MultiHarp data ("MultiHarp 150 4P").
         "hw_type": "Abberior MATRIX (SPAD23) converted",
     },
     "scan": {
+        # image: a scanned image (line markers in the stream)
+        # point: a time series in one spot (Imspector scan mode "t", e.g. for FCS):
+        #        no image, photons keep their time stamps, no LineStop markers
+        # auto:  point when the metadata scan mode has no x/y/z axis, else image
+        "measurement": AUTO,
         "pixels_x": AUTO,
         "pixels_y": AUTO,
         "pixel_size_um": AUTO,
@@ -93,6 +104,11 @@ def _merge(base, over):
 def load_config(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         user = yaml.safe_load(f) or {}
+    return config_from_dict(user)
+
+
+def config_from_dict(user: dict) -> dict:
+    """Defaults merged with a user configuration given as a dict (as read from YAML)."""
     cfg = _merge(DEFAULTS, user)
     given = [k for k in ("raw", "obf") if cfg["input"][k]]
     if len(given) != 1:
@@ -151,65 +167,22 @@ def resolve(cfg: dict, meta: dict | None) -> Resolved:
                              f"set scan/timing parameter '{key}' in the config file")
 
     m = meta or {}
-    pick("pixels_x", sc["pixels_x"], m.get("pixels_x"))
-    pick("pixels_y", sc["pixels_y"], m.get("pixels_y"))
-    pick("pixel_size_um", sc["pixel_size_um"],
-         m["pixel_size_x_m"] * 1e6 if "pixel_size_x_m" in m else None, " um")
-    pick("pixel_dwell_us", sc["pixel_dwell_us"],
-         m["pixel_dwell_per_pass_s"] * 1e6 if "pixel_dwell_per_pass_s" in m else None, " us")
-    pick("bidirectional", sc["bidirectional"], m.get("bidirectional"))
-    r.set("frames", int(sc["frames"]), "config")
-    r.set("scan_type", sc["scan_type"], "config")
-    r.set("line_start_offset_us", float(sc["line_start_offset_us"]), "config")
-    if sc["dwell_convention"] != "per_line_pass":
-        raise ValueError("only dwell_convention: per_line_pass is implemented")
-    r.set("dwell_convention", "per_line_pass", "config")
-
-    if r["bidirectional"]:
-        raise ValueError("bidirectional scanning is not implemented (no test data); "
-                         "the MATRIX stream gives only line-start markers")
-    if r["scan_type"] != "linear":
-        raise ValueError("only linear (non-harmonic) scanning is implemented")
-
-    # sequences
-    msr_seq = None
-    if meta and meta.get("channels"):
-        steps = meta["line_steps"]
-        chans = meta["channels"]
-        # Assign each Imspector channel to the line step(s) it is active in.
-        # Only the simple case "one channel per step" is mapped automatically.
-        if len(chans) == len(steps):
-            msr_seq = [{"name": c["name"], "line_accumulation": s} for c, s in zip(chans, steps)]
-            for c, s in zip(chans, steps):
-                rep = c["dwelltime_reported_s"]
-                per = m["pixel_dwell_per_pass_s"]
-                if per and rep and not _close(rep, per * s, 1e-6):
-                    r.warn(f"sequence '{c['name']}': Imspector reports dwell {rep*1e6:g} us, "
-                           f"expected per-pass dwell x accumulation = {per*s*1e6:g} us")
-        else:
-            r.warn(f".msr has {len(chans)} channels but {len(steps)} line steps; "
-                   "sequence mapping must be given in the config")
-    if acq["sequences"] in (AUTO, None):
-        if msr_seq is None:
-            raise ValueError("acquisition.sequences is 'auto' but cannot be derived from the "
-                             ".msr file; list the sequences with their line_accumulation")
-        r.set("sequences", msr_seq, MS)
+    meas = sc["measurement"]
+    mode = m.get("scan_mode")
+    is_point_mode = bool(mode) and not any(a in str(mode).lower() for a in "xyz")
+    if meas in (AUTO, None):
+        r.set("measurement", "point" if is_point_mode else "image",
+              f"{MS} (scan mode '{mode}')" if mode else "default")
+    elif meas in ("image", "point"):
+        r.set("measurement", meas, "config")
+        if mode and is_point_mode != (meas == "point"):
+            r.warn(f"scan.measurement is '{meas}', but the {MS} scan mode is '{mode}'")
     else:
-        seqs = [{"name": str(s.get("name", f"seq{i}")),
-                 "line_accumulation": int(s["line_accumulation"])}
-                for i, s in enumerate(acq["sequences"])]
-        r.set("sequences", seqs, "config")
-        if msr_seq is not None:
-            a = [s["line_accumulation"] for s in seqs]
-            b = [s["line_accumulation"] for s in msr_seq]
-            if a != b:
-                r.warn(f"line accumulations in config {a} differ from .msr line steps {b}")
-    if any(s["line_accumulation"] < 1 for s in r["sequences"]):
-        raise ValueError("line_accumulation must be >= 1")
-    if acq["mode"] != "line_interleaved":
-        raise ValueError("acquisition.mode must be 'line_interleaved' (a single sequence is "
-                         "the special case with one entry)")
-    r.set("acquisition_mode", "line_interleaved", "config")
+        raise ValueError("scan.measurement must be 'auto', 'image' or 'point'")
+    if r["measurement"] == "point":
+        _resolve_point(r, cfg, m, MS)
+    else:
+        _resolve_image(r, cfg, meta, m, MS, pick)
 
     # detector
     r.set("n_elements", int(det["n_elements"]), "config")
@@ -252,9 +225,6 @@ def resolve(cfg: dict, meta: dict | None) -> Resolved:
     r.set("laser_frequency_hz", tm["laser_frequency_hz"], "config" if tm["laser_frequency_hz"] != AUTO else "pending")
     r.set("line_frequency_hz_msr", m.get("line_frequency_hz"), MS if m else "n/a")
 
-    # geometry for header
-    r.set("x0_um", (m["offset_x_m"] - m["fov_x_m"] / 2) * 1e6 if m else 0.0, MS if m else "default")
-    r.set("y0_um", (m["offset_y_m"] - m["fov_y_m"] / 2) * 1e6 if m else 0.0, MS if m else "default")
     if m.get("crosstalk_filter_active"):
         r.warn("Imspector crosstalk filter was active; the raw stream is unfiltered")
     for c in (m.get("channels") or []):
@@ -263,3 +233,117 @@ def resolve(cfg: dict, meta: dict | None) -> Resolved:
                    f"(delay {c['gating_delay_s']*1e9:g} ns, width {c['gating_width_s']*1e9:g} ns). "
                    "The PTU contains all photons (no gating applied); apply the gate in analysis if wanted.")
     return r
+
+
+def _resolve_image(r: Resolved, cfg: dict, meta: dict | None, m: dict, MS: str, pick):
+    """Scan geometry and acquisition sequences of an image acquisition."""
+    sc, acq = cfg["scan"], cfg["acquisition"]
+    pick("pixels_x", sc["pixels_x"], m.get("pixels_x"))
+    pick("pixels_y", sc["pixels_y"], m.get("pixels_y"))
+    pick("pixel_size_um", sc["pixel_size_um"],
+         m["pixel_size_x_m"] * 1e6 if "pixel_size_x_m" in m else None, " um")
+    pick("pixel_dwell_us", sc["pixel_dwell_us"],
+         m["pixel_dwell_per_pass_s"] * 1e6 if "pixel_dwell_per_pass_s" in m else None, " us")
+    pick("bidirectional", sc["bidirectional"], m.get("bidirectional"))
+    r.set("frames", int(sc["frames"]), "config")
+    r.set("scan_type", sc["scan_type"], "config")
+    r.set("line_start_offset_us", float(sc["line_start_offset_us"]), "config")
+    if sc["dwell_convention"] != "per_line_pass":
+        raise ValueError("only dwell_convention: per_line_pass is implemented")
+    r.set("dwell_convention", "per_line_pass", "config")
+
+    if r["bidirectional"]:
+        raise ValueError("bidirectional scanning is not implemented (no test data); "
+                         "the MATRIX stream gives only line-start markers")
+    if r["scan_type"] != "linear":
+        raise ValueError("only linear (non-harmonic) scanning is implemented")
+
+    # sequences
+    msr_seq = None
+    if meta and meta.get("channels"):
+        steps = meta["line_steps"]
+        chans = meta["channels"]
+        # Assign each Imspector channel to the line step(s) it is active in.
+        # Only the simple case "one channel per step" is mapped automatically.
+        # "line step repetitions" repeats the whole line-step pattern; with one
+        # channel it is simply more accumulations of the same line
+        reps = int(m.get("line_step_repetitions") or 1)
+        if reps > 1 and len(steps) > 1:
+            raise ValueError(
+                f"{MS}: the line-step pattern {steps} is repeated {reps} times per line; "
+                "interleaved repeated patterns are not implemented (no test data yet)")
+        steps = [s * reps for s in steps]
+        if len(chans) == len(steps):
+            msr_seq = [{"name": c["name"], "line_accumulation": s} for c, s in zip(chans, steps)]
+            for c, s in zip(chans, steps):
+                rep = c["dwelltime_reported_s"]
+                per = m["pixel_dwell_per_pass_s"]
+                if per and rep and not _close(rep, per * s, 1e-6):
+                    r.warn(f"sequence '{c['name']}': Imspector reports dwell {rep*1e6:g} us, "
+                           f"expected per-pass dwell x accumulation = {per*s*1e6:g} us")
+        else:
+            r.warn(f".msr has {len(chans)} channels but {len(steps)} line steps; "
+                   "sequence mapping must be given in the config")
+    if acq["sequences"] in (AUTO, None):
+        if msr_seq is None:
+            raise ValueError("acquisition.sequences is 'auto' but cannot be derived from the "
+                             ".msr file; list the sequences with their line_accumulation")
+        r.set("sequences", msr_seq, MS)
+    else:
+        seqs = [{"name": str(s.get("name", f"seq{i}")),
+                 "line_accumulation": int(s["line_accumulation"])}
+                for i, s in enumerate(acq["sequences"])]
+        r.set("sequences", seqs, "config")
+        if msr_seq is not None:
+            a = [s["line_accumulation"] for s in seqs]
+            b = [s["line_accumulation"] for s in msr_seq]
+            if a != b:
+                r.warn(f"line accumulations in config {a} differ from .msr line steps {b}")
+    if any(s["line_accumulation"] < 1 for s in r["sequences"]):
+        raise ValueError("line_accumulation must be >= 1")
+    if acq["mode"] != "line_interleaved":
+        raise ValueError("acquisition.mode must be 'line_interleaved' (a single sequence is "
+                         "the special case with one entry)")
+    r.set("acquisition_mode", "line_interleaved", "config")
+
+    # geometry for header
+    r.set("x0_um", (m["offset_x_m"] - m["fov_x_m"] / 2) * 1e6 if m else 0.0, MS if m else "default")
+    r.set("y0_um", (m["offset_y_m"] - m["fov_y_m"] / 2) * 1e6 if m else 0.0, MS if m else "default")
+
+
+def _resolve_point(r: Resolved, cfg: dict, m: dict, MS: str):
+    """A point measurement (time series in one spot): no scan geometry.  One
+    'sequence' holds all photons; its name is the Imspector channel name."""
+    sc, acq = cfg["scan"], cfg["acquisition"]
+    chans = m.get("channels") or []
+    if acq["sequences"] not in (AUTO, None):
+        seqs = acq["sequences"]
+        if len(seqs) != 1:
+            raise ValueError("a point measurement has one sequence; acquisition.sequences "
+                             f"lists {len(seqs)}")
+        r.set("sequences", [{"name": str(seqs[0].get("name", "point")), "line_accumulation": 1}],
+              "config")
+    elif len(chans) == 1:
+        r.set("sequences", [{"name": chans[0]["name"], "line_accumulation": 1}], MS)
+    else:
+        if len(chans) > 1:
+            r.warn(f"{MS} lists {len(chans)} channels for a point measurement; the stream "
+                   "of one detector is converted as one series")
+        r.set("sequences", [{"name": "point", "line_accumulation": 1}], "default")
+    r.set("frames", int(sc["frames"]), "config")
+    r.set("acquisition_mode", "point", "measurement")
+    dw = sc["pixel_dwell_us"]
+    if dw not in (AUTO, None):
+        r.set("pixel_dwell_us", float(dw), "config")
+    else:
+        v = m.get("pixel_dwell_per_pass_s")
+        r.set("pixel_dwell_us", v * 1e6 if v else None,
+              f"{MS} (Imspector's time-series bin)" if v else "n/a")
+    ignored = [k for k in ("pixels_x", "pixels_y", "pixel_size_um", "bidirectional")
+               if sc[k] not in (AUTO, None)]
+    if sc["line_start_offset_us"]:
+        ignored.append("line_start_offset_us")
+    if ignored:
+        r.warn(f"point measurement: scan settings {ignored} have no meaning and are ignored")
+    if cfg["output"]["split_sequences"]:
+        r.warn("point measurement: output.split_sequences is ignored (one series)")

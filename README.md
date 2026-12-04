@@ -38,6 +38,9 @@ plus frame and line markers.
 * **Line-interleaved sequences** (e.g. CONF + STED with different line
   accumulations), optionally split into one PTU per sequence for software that
   cannot handle interleaved sequences.
+* **Point measurements** (time series in one spot, Imspector scan mode `t`, e.g.
+  for FCS): recognised automatically; written without image markers, every photon
+  with its own time stamp ([below](#point-measurements-fcs)).
 * **TDC calibration** (code-density) per element, re-usable for dim data.
 * **Provenance for every parameter:** each value is reported together with where
   it came from (config, `.msr`/`.obf`, or measured from the stream), and
@@ -188,12 +191,54 @@ Without installing, the package also runs as `PYTHONPATH=src python -m matrix2pt
 
 ---
 
+## Batch conversion (a whole folder)
+
+```bash
+matrix2ptu batch D:/data/2026-11-30 --config configs/batch_example.yaml --dry-run
+matrix2ptu batch D:/data/2026-11-30 --config configs/batch_example.yaml --validate
+```
+
+**What to put in the folder, per acquisition:**
+
+| acquisition saved as | files needed | notes |
+|---|---|---|
+| streamed `.obf` | `Cell1.obf` | carries its own parameters; `Cell1.msr` (same name) is optional and used as a cross-check and validation reference |
+| `.raw` | `Cell1.raw` **and** `Cell1.msr` | the `.raw` has no header; the `.msr` must be from the **same acquisition** and have the **same file name** |
+
+* Image `.obf` files (no photon events) and `.msr` files on their own are
+  skipped and listed in the summary.
+* Rename files so that each `.raw` and its `.msr` share the name before the
+  extension (`Sequence.raw` + `Sequence2.msr` would not be paired).
+* Keep one measurement session per folder. Settings in the `--config` file
+  apply to every file; leave scan, sequence and timing values on `auto` unless
+  they are identical for all files.
+* For dim acquisitions, give `timing.tdc_calibration_file` from a bright
+  acquisition of the same session (the conversion stops with a clear message
+  otherwise).
+* Worth noting for each folder (in a text file): the acquisition order or
+  times, sample, dye, and anything unusual. The files carry no acquisition
+  time stamp.
+
+**Output** (default `<folder>/matrix2ptu_out`, or `--out`): one subfolder per
+acquisition with the PTU files, the conversion report and `config_used.yaml`,
+plus `batch_summary.csv` (semicolon-separated, opens in Excel) and
+`batch_summary.json` (with all warnings). A file that fails does not stop the
+batch; its error is in the summary. Options: `--recursive` (subfolders),
+`--overwrite`, `--validate`, `--no-flopa`, `--dry-run`. Exit code 1 if any
+file failed, 2 if a validation check failed.
+
+On Windows (portable zip): `matrix2ptu batch "D:\data\měření 1" --config
+configs\batch_example.yaml`; quote paths with spaces.
+
+---
+
 ## Commands
 
 | command | purpose |
 |---|---|
 | `matrix2ptu inspect STREAM [--msr MSR]` | summarise a `.raw` / streamed `.obf` (and its metadata) |
 | `matrix2ptu convert CONFIG [--dry-run] [--validate] [--tif TIF] [--no-flopa]` | convert according to a YAML config |
+| `matrix2ptu batch FOLDER [--config SHARED] [--out DIR] [--recursive] [--overwrite] [--dry-run] [--validate]` | convert every `.raw` / streamed `.obf` in a folder ([above](#batch-conversion-a-whole-folder)) |
 | `matrix2ptu ism-calibrate ... --experimental` | **experimental, disabled by default**: pixel-reassignment calibration ([below](#pixel-reassignment-ism--experimental-disabled-by-default)) |
 | `matrix2ptu ism-reassign ... --experimental` | **experimental, disabled by default**: apply pixel reassignment |
 
@@ -242,6 +287,7 @@ timing:
 |---|---|---|
 | `input.raw` / `input.obf` | the event stream: a `.raw` file or a streamed `.obf` (exactly one) | — |
 | `input.msr` | metadata and validation reference | optional for `.obf` (its own parameters are used) |
+| `scan.measurement` | `image` or `point` (time series in one spot, e.g. FCS) | `auto`: `point` when the `.msr`/`.obf` scan mode has no x/y/z axis (e.g. `t`) |
 | `scan.pixels_x`, `pixels_y` | image size | `.msr` (checked against the number of line markers) |
 | `scan.pixel_size_um` | pixel size (header only) | `.msr` |
 | `scan.pixel_dwell_us` | dwell **per line pass** | `.msr` (`pixel_steps/total`); checked against the line period |
@@ -249,7 +295,7 @@ timing:
 | `scan.bidirectional`, `scan_type` | only monodirectional linear scanning is implemented | `.msr` |
 | `scan.frames` | number of frames | checked against frame markers |
 | `scan.line_start_offset_us` | shift of the pixel grid relative to the line marker | **user** (default 0) |
-| `acquisition.sequences` | ordered list of `{name, line_accumulation}`, in the order they are acquired for each y-line | `.msr` line steps (checked against the photon counts per pass) |
+| `acquisition.sequences` | ordered list of `{name, line_accumulation}`, in the order they are acquired for each y-line | `.msr` line steps × line-step repetitions (one channel; checked against the number of line markers) |
 | `detector.n_elements`, `sync_element`, `sync_divider` | 23, 23, 32 (established from the data) | — |
 | `timing.laser_frequency_hz` | laser repetition rate | measured: pulses per line × line frequency — **needs the `.msr` or a user value** |
 | `timing.microtime_resolution_ps` | PTU micro-time bin (default 5 ps) | user choice |
@@ -257,6 +303,7 @@ timing:
 | `timing.tdc_calibration_file` | re-use a TDC table (`*_tdc_calibration.npz`) | needed for dim data; missing TDC codes are filled from neighbouring codes |
 | `output.modes` | `detector_resolved`, `pooled` | — |
 | `output.split_sequences` | also write one PTU per sequence | — |
+| `output.drop_outside_line_windows` | `true`: do not write photons outside the line windows (before the first line start, scanner flyback; for point measurements: outside the series). Default `false` keeps all events. The count is always in the conversion report | — |
 | `output.hw_type` | PTU `HW_Type` string | — |
 
 Fully commented examples: [`configs/matrix.yaml`](configs/matrix.yaml),
@@ -286,9 +333,37 @@ With `split_sequences: true`, one PTU per sequence is written in addition.
 **line accumulations** to match the config, e.g. `(1)` for a single sequence or
 `(2, 5)` for CONF with 2 and STED with 5 accumulations. Markers: frame = 4,
 line start = 1, line stop = 2 (FLOPA defaults). The detector-resolved file gives
-a `channel` dimension of 23. Photons recorded during the scanner flyback stay in
-the PTU but fall outside the line windows; image readers ignore them, whole-file
-decay histograms include them ([OBF_REPORT §6.3](docs/OBF_REPORT.md)).
+a `channel` dimension of 23. By default, photons recorded during the scanner
+flyback stay in the PTU but fall outside the line windows; image readers ignore
+them, whole-file decay histograms and correlations include them
+([OBF_REPORT §6.3](docs/OBF_REPORT.md)). Set
+`output.drop_outside_line_windows: true` to leave them out of the PTU.
+
+### Point measurements (FCS)
+
+A time series in one spot (Imspector scan mode `t`) is converted like this:
+
+* every photon keeps its laser pulse index (macro time) and micro time; nothing
+  is binned. Imspector's time-series bin (`pixel_dwell`, e.g. 10 µs) is only
+  stored in the header (`UsrMX_ImspectorBin_us`);
+* the PTU has `Measurement_SubMode = 1` (point) and no image tags. The two
+  markers of the stream (frame and line, at the start of the series) are written
+  as markers 3 and 1;
+* the **series window** is [line marker, line marker + 1 / line frequency), i.e.
+  exactly Imspector's series (10 s for a 10 s measurement). The few photons
+  outside it (dark counts before the start and after the end) are counted in the
+  report and removed with `output.drop_outside_line_windows: true`;
+* the laser frequency cannot be measured without scan lines; it is taken from the
+  Imspector sync setting (internal sync) or Imspector's measurement of the
+  external sync input, or from `timing.laser_frequency_hz`;
+* `--validate` compares the photon count, time trace and decay with Imspector's
+  time-series stack in the `.msr` (checks T1, D1) and the per-element alignment (D2).
+
+Tested on one 10 s bead measurement (Matrix 1, 640 nm, 25.75 M photons): all
+17 checks pass; the counts per 10 ms agree with Imspector's to 0.016 %.
+Imspector's 10 µs bins are 9.8 ppm shorter than 10 µs on the laser clock, so
+bin-by-bin comparisons with Imspector's trace need that correction (irrelevant
+for FCS). Not yet tested on a free dye in solution.
 
 **SymPhoTime 64**: not tested yet ([REPORT §8](docs/REPORT.md)). Start with the
 pooled PTU. For sequence data use `split_sequences: true`; each per-sequence

@@ -3,6 +3,7 @@
     python -m matrix2ptu inspect  inputs/Matrix.raw [--msr inputs/Matrix.msr]
     python -m matrix2ptu inspect  inputs2/MatrixOBF.obf [--msr inputs2/MatrixOBF.msr]
     python -m matrix2ptu convert  configs/matrix.yaml [--validate] [--tif inputs/Intensity.tif]
+    python -m matrix2ptu batch    D:/data/day1 [--config configs/batch_example.yaml] [--out D:/ptu]
 
 Pixel reassignment (ism-calibrate, ism-reassign) is EXPERIMENTAL and disabled by
 default: its correctness is not established yet. It runs only with --experimental.
@@ -34,6 +35,17 @@ def main(argv=None):
     c.add_argument("--no-flopa", action="store_true", help="skip the tttrkit/FLOPA reconstruction check")
     c.add_argument("--dry-run", action="store_true",
                    help="decode and check parameters, write only the report (no PTU)")
+
+    b = sub.add_parser("batch", help="convert every .raw / streamed .obf in a folder")
+    b.add_argument("folder", help="folder with the .raw / .obf files (and their .msr files)")
+    b.add_argument("--config", help="YAML with settings shared by all files (no 'input' section)")
+    b.add_argument("--out", help="output folder (default: <folder>/matrix2ptu_out)")
+    b.add_argument("--recursive", action="store_true", help="also search subfolders")
+    b.add_argument("--validate", action="store_true", help="run the validation checks for each file")
+    b.add_argument("--no-flopa", action="store_true", help="skip the tttrkit/FLOPA reconstruction check")
+    b.add_argument("--overwrite", action="store_true", help="replace existing PTU files")
+    b.add_argument("--dry-run", action="store_true",
+                   help="decode and check every file, write only the reports (no PTU)")
 
     k = sub.add_parser("ism-calibrate", help="EXPERIMENTAL, disabled by default: bead calibration of pixel-reassignment shifts")
     k.add_argument("--seq", action="append", required=True, metavar="NAME=PTU",
@@ -81,6 +93,16 @@ def main(argv=None):
                 out = validate(res, tif_path=args.tif, run_flopa=not args.no_flopa)
                 if any(ch["passed"] is False for ch in out["checks"]):
                     return 2
+        elif args.cmd == "batch":
+            from .batch import run_batch
+            s = run_batch(args.folder, out_dir=args.out, config_path=args.config,
+                          recursive=args.recursive, validate=args.validate,
+                          run_flopa=not args.no_flopa, overwrite=args.overwrite,
+                          dry_run=args.dry_run)
+            if s["n_failed"]:
+                return 1
+            if s["n_validation_failed"]:
+                return 2
         elif args.cmd == "ism-calibrate":
             print("WARNING: experimental pixel reassignment; do not use the results for analysis.")
             from . import ism

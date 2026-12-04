@@ -482,3 +482,228 @@ def test_ism_commands_disabled_without_experimental(tmp_path, capsys):
     assert not (tmp_path / "o").exists()
     rc = main(["ism-calibrate", "--seq", "CONF=x.ptu", "--detect-in", "CONF", "--out", "c.json"])
     assert rc == 1 and "--experimental" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# Line windows (flyback photons) and batch conversion, on a synthetic scan
+# --------------------------------------------------------------------------- #
+SCAN_CFG = {
+    "scan": {"pixels_x": 4, "pixels_y": 3, "pixel_size_um": 0.1, "pixel_dwell_us": 10,
+             "bidirectional": False},
+    "acquisition": {"sequences": [{"name": "CONF", "line_accumulation": 1}]},
+    "timing": {"laser_frequency_hz": 40e6, "apply_element_delays": False},
+}
+
+
+def _synthetic_scan(path, seed=0):
+    """3 lines of 4 x 10 us (window ~3917 ticks), line period 5000 ticks:
+    5 photons inside each line window, 2 in each flyback, 2 before the first
+    line.  Returns (inside, flyback, before)."""
+    rng = np.random.default_rng(seed)
+    period = 32 * 25e-9 / 10.2127e-9                    # sync ticks at 40 MHz / 32
+    t_sync = np.round(np.arange(260) * period).astype(np.int64) + 100
+    line0 = 1000
+    lines = [line0 + 5000 * i for i in range(3)]
+    ev = [(int(t), 0, _word_photon(23, 5, int(t))) for t in t_sync]
+    ev.append((line0 - 80, 1, _word_marker(1, 0, 0, line0 - 80)))
+    ev += [(t, 1, _word_marker(0, 1, 0, t)) for t in lines]
+    ph = [line0 - 500, line0 - 300]                          # before the first line
+    for ls in lines:
+        ph += [ls + o for o in (100, 900, 1700, 2500, 3700)]  # inside
+        ph += [ls + o for o in (4200, 4700)]                  # flyback
+    ev += [(t, 2, _word_photon(int(rng.integers(0, 23)), 300, t)) for t in ph]
+    ev.sort(key=lambda e: (e[0], e[1]))
+    np.array([w for _, _, w in ev] + [0] * 7, dtype="<u4").tofile(path)
+    return 15, 6, 2
+
+
+def _tdc_table(folder):
+    """A linear TDC table: the synthetic files have too few photons to self-calibrate."""
+    p = os.path.join(str(folder), "tdc.npz")
+    tdc.TdcCalibration({e: np.arange(1024) / 1024 for e in range(24)}, "test").save(p)
+    return p
+
+
+def _scan_cfg(raw, out, **output):
+    import copy
+    from matrix2ptu.config import config_from_dict
+    u = copy.deepcopy(SCAN_CFG)
+    u["timing"]["tdc_calibration_file"] = _tdc_table(out.parent)
+    u["input"] = {"raw": str(raw)}
+    u["output"] = {"directory": str(out), "overwrite": True, **output}
+    return config_from_dict(u)
+
+
+def _ptu_photons(path):
+    import ptufile
+    with ptufile.PtuFile(path) as p:
+        rec = p.decode_records()
+    return int(((rec["channel"] >= 0) & (rec["marker"] == 0)).sum())
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_line_windows_keep_or_drop(tmp_path, drop):
+    from matrix2ptu.converter import convert
+    from matrix2ptu.validate import validate
+    raw = tmp_path / "scan.raw"
+    n_in, n_fly, n_before = _synthetic_scan(raw)
+    res = convert("test", cfg=_scan_cfg(raw, tmp_path / "out", drop_outside_line_windows=drop),
+                  keep_validation_data=True)
+    olw = res["report"]["derived"]["photons_outside_line_windows"]
+    assert olw["dropped"] is drop
+    assert olw["photons_before_first_line_start"] == n_before
+    assert olw["photons_after_line_window_per_sequence"][0]["photons"] == n_fly
+    expected = n_in if drop else n_in + n_fly + n_before
+    for f in res["report"]["outputs"]:
+        assert f["photons"] == expected
+        assert _ptu_photons(f["file"]) == expected
+    v = validate(res, run_flopa=False)
+    # D2 (IRF alignment between elements) needs real decays; synthetic photons are random
+    failed = [c for c in v["checks"] if c["passed"] is False and not c["check"].startswith("D2")]
+    assert not failed, failed
+
+
+def test_batch_converts_folder_and_reports_failures(tmp_path):
+    import yaml
+    from matrix2ptu.batch import run_batch
+    data = tmp_path / "data"
+    data.mkdir()
+    _synthetic_scan(data / "cell 1.raw", seed=1)
+    _synthetic_scan(data / "Buňka_2.raw", seed=2)
+    np.arange(50, dtype="<u4").tofile(data / "broken.raw")              # not a valid stream
+    _write_obf(data / "image.obf", [("img", np.zeros((23, 5, 4), np.int16), b"", 1)])
+    (data / "notes.txt").write_text("ignored")
+    shared = tmp_path / "shared.yaml"
+    sc = {**SCAN_CFG, "timing": {**SCAN_CFG["timing"], "tdc_calibration_file": _tdc_table(tmp_path)}}
+    shared.write_text(yaml.safe_dump({**sc, "output": {"modes": ["pooled"],
+                                                              "drop_outside_line_windows": True}}),
+                      encoding="utf-8")
+    s = run_batch(str(data), out_dir=str(tmp_path / "out"), config_path=str(shared), validate=True,
+                  run_flopa=False)
+    rows = {os.path.basename(r["file"]): r for r in s["acquisitions"]}
+    assert set(rows) == {"cell 1.raw", "Buňka_2.raw", "broken.raw"}
+    assert rows["broken.raw"]["status"] == "failed" and rows["broken.raw"]["error"]
+    for n in ("cell 1.raw", "Buňka_2.raw"):
+        r = rows[n]
+        assert r["status"] == "converted" and r["validation"] == "PASS", r
+        assert r["photons_outside_line_windows"] == 8 and r["outside_removed"] == "yes"
+        ptu = tmp_path / "out" / os.path.splitext(n)[0] / f"{os.path.splitext(n)[0]}_pooled.ptu"
+        assert _ptu_photons(str(ptu)) == 15
+        assert (tmp_path / "out" / os.path.splitext(n)[0] / "config_used.yaml").exists()
+    assert [os.path.basename(k["file"]) for k in s["skipped"]] == ["image.obf"]
+    assert s["n_failed"] == 1
+    text = (tmp_path / "out" / "batch_summary.csv").read_text(encoding="utf-8-sig")
+    assert text.splitlines()[0].startswith("file;kind;msr;status")
+    assert "Buňka_2.raw" in text
+
+
+def test_batch_config_must_not_name_inputs(tmp_path):
+    from matrix2ptu.batch import run_batch
+    (tmp_path / "d").mkdir()
+    c = tmp_path / "c.yaml"
+    c.write_text("input:\n  raw: x.raw\n")
+    with pytest.raises(ValueError, match="must not name input files"):
+        run_batch(str(tmp_path / "d"), config_path=str(c))
+
+
+def _synthetic_point(path, seed=1):
+    """A point measurement: one frame + one line marker at the start of the
+    series, 3 photons before them, 20 after.  Returns (before, after)."""
+    rng = np.random.default_rng(seed)
+    period = 32 * 25e-9 / 10.2127e-9
+    t_sync = np.round(np.arange(300) * period).astype(np.int64) + 100
+    start = 2000
+    ev = [(int(t), 0, _word_photon(23, 5, int(t))) for t in t_sync]
+    ev.append((start - 4, 1, _word_marker(1, 0, 0, start - 4)))
+    ev.append((start, 1, _word_marker(0, 1, 0, start)))
+    ph = [500, 900, 1500] + [start + 100 + 300 * i for i in range(20)]
+    ev += [(t, 2, _word_photon(int(rng.integers(0, 23)), 300, t)) for t in ph]
+    ev.sort(key=lambda e: (e[0], e[1]))
+    np.array([w for _, _, w in ev] + [0] * 7, dtype="<u4").tofile(path)
+    return 3, 20
+
+
+def _point_cfg(raw, out, **output):
+    from matrix2ptu.config import config_from_dict
+    return config_from_dict({
+        "input": {"raw": str(raw)},
+        "scan": {"measurement": "point"},
+        "timing": {"laser_frequency_hz": 40e6, "apply_element_delays": False,
+                   "tdc_calibration_file": _tdc_table(out.parent)},
+        "output": {"directory": str(out), "overwrite": True, **output}})
+
+
+def test_point_measurement_needs_point_mode(tmp_path):
+    from matrix2ptu.converter import convert
+    raw = tmp_path / "point.raw"
+    _synthetic_point(raw)
+    cfg = _point_cfg(raw, tmp_path / "out")
+    cfg["scan"]["measurement"] = "image"
+    cfg["scan"].update(pixels_x=4, pixels_y=1, pixel_size_um=0.1, pixel_dwell_us=10, bidirectional=False)
+    cfg["acquisition"]["sequences"] = [{"name": "CONF", "line_accumulation": 1}]
+    with pytest.raises(Exception, match="scan.measurement: point"):
+        convert("test", cfg=cfg)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_point_measurement(tmp_path, drop):
+    import ptufile
+    from matrix2ptu.converter import convert
+    from matrix2ptu.validate import validate
+    raw = tmp_path / "point.raw"
+    n_before, n_after = _synthetic_point(raw)
+    res = convert("test", cfg=_point_cfg(raw, tmp_path / "out", drop_outside_line_windows=drop),
+                  keep_validation_data=True)
+    rep = res["report"]
+    assert rep["derived"]["measurement"] == "point"
+    olw = rep["derived"]["photons_outside_line_windows"]
+    assert olw["photons_before_series_start"] == n_before
+    assert olw["photons_after_series_end"] == 0          # no line frequency: open-ended
+    assert olw["dropped"] is drop
+    for f in rep["outputs"]:
+        assert _ptu_photons(f["file"]) == n_after + (0 if drop else n_before)
+        assert f["line_stop_markers"] == 0
+        with ptufile.PtuFile(f["file"]) as p:
+            assert p.tags["Measurement_SubMode"] == 1
+            assert "ImgHdr_PixX" not in p.tags
+            assert not p.is_image
+    v = validate(res, run_flopa=False)
+    failed = [c for c in v["checks"] if c["passed"] is False and c["check"] != "D2 element alignment"]
+    assert not failed, failed
+
+
+def _image_meta(**kw):
+    m = {"pixels_x": 250, "pixels_y": 250, "pixel_size_x_m": 4e-8, "bidirectional": False,
+         "pixel_dwell_per_pass_s": 1e-4, "scan_mode": "xy", "line_steps": [1],
+         "line_step_repetitions": 1, "offset_x_m": 0.0, "offset_y_m": 0.0, "fov_x_m": 1e-5,
+         "fov_y_m": 1e-5, "element_delays_s": [0.0] * 23, "common_delay_s": -1.28e-8,
+         "channels": [{"name": "STAR RED_CONF", "dwelltime_reported_s": 3e-4}]}
+    m.update(kw)
+    return m
+
+
+def test_line_step_repetitions_are_accumulations():
+    """Matrix2 2026-11-30 LA3: accumulation set by 'line step repetitions' (3),
+    not by the line steps; Imspector reports dwell 3 x 100 us."""
+    from matrix2ptu.config import config_from_dict, resolve
+    cfg = config_from_dict({"input": {"raw": "x.raw"}})
+    r = resolve(cfg, _image_meta(line_step_repetitions=3))
+    assert r["measurement"] == "image"
+    assert r["sequences"] == [{"name": "STAR RED_CONF", "line_accumulation": 3}]
+    assert not any("dwell" in w for w in r.warnings)
+    meta2 = _image_meta(line_step_repetitions=2, line_steps=[1, 3],
+                        channels=[{"name": "A", "dwelltime_reported_s": 1e-4},
+                                  {"name": "B", "dwelltime_reported_s": 3e-4}])
+    with pytest.raises(ValueError, match="repeated 2 times"):
+        resolve(cfg, meta2)
+
+
+def test_point_mode_detected_from_scan_mode():
+    from matrix2ptu.config import config_from_dict, resolve
+    cfg = config_from_dict({"input": {"raw": "x.raw"}})
+    r = resolve(cfg, _image_meta(scan_mode="t", pixel_dwell_per_pass_s=1e-5,
+                                 channels=[{"name": "FCS", "dwelltime_reported_s": 1e-5}]))
+    assert r["measurement"] == "point"
+    assert r["sequences"] == [{"name": "FCS", "line_accumulation": 1}]
+    assert resolve(cfg, _image_meta(scan_mode="xyt"))["measurement"] == "image"
+    assert resolve(cfg, _image_meta(scan_mode=""))["measurement"] == "image"
