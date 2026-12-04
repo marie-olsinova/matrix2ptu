@@ -158,7 +158,10 @@ photon for the absolute time and phase. For Matrix it is tttrkit's reconstructio
   bins and the laser clock (only matters for comparing with Imspector's trace).
 * **M. Two detectors in one acquisition:** *done 2026-12-04:* one event file per detector with
   identical parameters; detector from `input.detector` or the file name; shared `.msr`
-  paired by parameters; validation per detector. Tested on `M1_/M2_beads_sequence_A4`.
+  paired by parameters; validation per detector. Tested on `M1_/M2_beads_sequence_LA1_LA1_A4`
+  and `..._LA5_LA2_A4` (accumulation 5 for M1 / 561 nm, 2 for M2 / 488 nm, 20 us per pass;
+  21/21 checks per detector). The M1 stream there has 11.5 % of its photons during the
+  flyback; `drop_outside_line_windows` removes exactly those and leaves the images unchanged.
 * **F. Pixel reassignment:** *done 2026-10-22 with a bead calibration* (ISM_REPORT.md):
   `ism-calibrate` / `ism-reassign`, event-level reassigned PTUs.
 

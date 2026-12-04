@@ -731,8 +731,16 @@ def test_detector_names():
 def test_two_detector_acquisition_pairs_shared_msr():
     from matrix2ptu.batch import find_inputs
     todo, _ = find_inputs(r"C:\Users\Marie\Desktop\Matrix2PTU\2026-12-04 PTU Matrix")
+    from matrix2ptu.config import config_from_dict, resolve
+    from matrix2ptu.msr_meta import read_msr_metadata
     a4 = {os.path.basename(t["file"]): t for t in todo if "_A4" in t["file"]}
-    assert set(a4) == {"M1_beads_sequence_LA1_LA1_A4.obf", "M2_beads_sequence_LA1_LA1_A4.obf"}
-    for t in a4.values():
-        assert os.path.basename(t["msr"]) == "M1_M2_beads_sequence_LA1_LA1_A4.msr"
+    assert set(a4) == {f"M{d}_beads_sequence_{la}_A4.obf" for d in (1, 2) for la in ("LA1_LA1", "LA5_LA2")}
+    for name, t in a4.items():
+        la = name[len("M1_beads_sequence_"):-len("_A4.obf")]
+        assert os.path.basename(t["msr"]) == f"M1_M2_beads_sequence_{la}_A4.msr"
         assert t["msr_match"] == "same Imspector parameters"
+    # different accumulation per detector channel: line steps [5, 2], 20 us per pass
+    t = a4["M1_beads_sequence_LA5_LA2_A4.obf"]
+    r = resolve(config_from_dict({"input": {"obf": t["file"]}}), read_msr_metadata(t["file"], "Matrix1"))
+    assert [q["line_accumulation"] for q in r["sequences"]] == [5, 2]
+    assert r["pixel_dwell_us"] == pytest.approx(20.0)
