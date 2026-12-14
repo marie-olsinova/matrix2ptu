@@ -79,7 +79,7 @@ the packages. Nothing is installed on the computer and no administrator rights
 are needed.
 
 1. **Download** `matrix2ptu-<version>-windows-x64.zip` from the
-   [Releases page](https://github.com/irigi/matrix2ptu/releases/latest)
+   [Releases page](https://github.com/marie-olsinova/matrix2ptu/releases/latest)
    (under *Assets*).
 2. **Unzip** it anywhere, for example to `C:\matrix2ptu`
    (right-click → *Extract All…*). You get a folder
@@ -113,7 +113,7 @@ YAML treats `\` inside double quotes as an escape character).
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/irigi/matrix2ptu.git
+git clone https://github.com/marie-olsinova/matrix2ptu.git
 cd matrix2ptu
 python3 -m venv .venv
 source .venv/bin/activate

@@ -31,4 +31,4 @@ PIXEL REASSIGNMENT
   Experimental and disabled by default (correctness not established yet).
   convert never applies it.
 
-Source, updates: https://github.com/irigi/matrix2ptu/releases
+Source, updates: https://github.com/marie-olsinova/matrix2ptu/releases
