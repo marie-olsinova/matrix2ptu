@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "matrix2ptu"
-version = "0.1.0"
+version = "0.2.0"
 description = "Convert Abberior MATRIX (SPAD23) .raw / streamed .obf photon streams to PicoQuant PTU"
 readme = "README.md"
 authors = [{ name = "Jan Olšina" }]

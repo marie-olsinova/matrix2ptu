@@ -100,7 +100,7 @@ are needed.
    spaces in double quotes: `matrix2ptu batch "D:\Data\měření 1"`.
 
 `matrix2ptu.bat` can also be called with its full path from any terminal or
-script, e.g. `C:\matrix2ptu\matrix2ptu-0.1.0-windows-x64\matrix2ptu.bat convert my.yaml`.
+script, e.g. `C:\matrix2ptu\matrix2ptu-0.2.0-windows-x64\matrix2ptu.bat convert D:\Data\Cell1.obf`.
 
 Updating: download the new zip and unzip it next to (or instead of) the old
 folder. Your own configs and data are not inside the folder, so nothing is lost.
